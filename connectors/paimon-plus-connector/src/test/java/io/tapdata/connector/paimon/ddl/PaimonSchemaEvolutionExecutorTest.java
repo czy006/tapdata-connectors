@@ -17,6 +17,8 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -170,6 +172,38 @@ class PaimonSchemaEvolutionExecutorTest {
         assertFalse(host.stickyFailed);
     }
 
+    @Test
+    void missingTableIdAndBlankFieldNamePrimaryKeyOnlyMustFenceUnderFail() {
+        RecordingHost host =
+                new RecordingHost("default", baseSchema(), PaimonIncompatibleDdlPolicy.FAIL, false);
+        Log log = mock(Log.class);
+        TapConnectorContext ctx = mockContext(log, null);
+        PaimonSchemaEvolutionExecutor executor = new PaimonSchemaEvolutionExecutor(host, log);
+
+        TapNewFieldEvent noTableId = new TapNewFieldEvent().field(new TapField("age", "INT"));
+        PaimonSchemaEvolutionException missingIdEx =
+                assertThrows(
+                        PaimonSchemaEvolutionException.class,
+                        () -> executor.executeNewField(ctx, noTableId));
+        assertEquals("INVALID_TABLE_ID", missingIdEx.reasonCode());
+        assertTrue(host.stickyFailed, "missing tableId under FAIL must fence host");
+
+        RecordingHost host2 =
+                new RecordingHost("default", baseSchema(), PaimonIncompatibleDdlPolicy.FAIL, false);
+        PaimonSchemaEvolutionExecutor executor2 = new PaimonSchemaEvolutionExecutor(host2, log);
+        TapAlterFieldAttributesEvent blankFieldPkOnly =
+                new TapAlterFieldAttributesEvent()
+                        .fieldName("   ")
+                        .primaryChange(new ValueChange<>(null, 1));
+        blankFieldPkOnly.setTableId("orders");
+        PaimonSchemaEvolutionException blankFieldEx =
+                assertThrows(
+                        PaimonSchemaEvolutionException.class,
+                        () -> executor2.executeAlterFieldAttributes(ctx, blankFieldPkOnly));
+        assertEquals("INVALID_FIELD_NAME", blankFieldEx.reasonCode());
+        assertTrue(host2.stickyFailed);
+    }
+
     @SuppressWarnings("unchecked")
     private static TapConnectorContext mockContext(Log log, TapTable tapTable) {
         TapConnectorContext ctx = mock(TapConnectorContext.class);
@@ -215,6 +249,16 @@ class PaimonSchemaEvolutionExecutorTest {
         @Override
         public boolean isHashKeyEnabled(String tableName) {
             return hashKeyEnabled;
+        }
+
+        @Override
+        public Collection<String> cachedSourcePrimaryKeys(String tableName) {
+            return Collections.emptyList();
+        }
+
+        @Override
+        public void recordSchemaEvolutionFailure(Throwable failure) {
+            stickyFailed = true;
         }
 
         @Override

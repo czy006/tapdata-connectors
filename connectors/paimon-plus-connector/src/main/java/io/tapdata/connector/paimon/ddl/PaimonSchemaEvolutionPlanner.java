@@ -69,6 +69,16 @@ public final class PaimonSchemaEvolutionPlanner {
                 continue;
             }
 
+            if (isBlank(field.getDataType())) {
+                recordIncompatible(
+                        builder,
+                        policy,
+                        "INVALID_DATA_TYPE",
+                        fieldName,
+                        "TapNewFieldEvent field is missing dataType");
+                continue;
+            }
+
             DataType rawType;
             try {
                 boolean requestedNullable = !Boolean.FALSE.equals(field.getNullable());
@@ -90,26 +100,10 @@ public final class PaimonSchemaEvolutionPlanner {
             DataType nullableType = rawType;
             if (!rawType.isNullable()) {
                 nullableType = rawType.copy(true);
-                builder.addWarning(
-                        "NEW_FIELD_NOT_NULL_RELAXED",
-                        fieldName,
-                        "Paimon 1.3.2 forbids NOT NULL on ADD COLUMN; relaxed to nullable");
             }
 
-            if (Boolean.TRUE.equals(field.getPrimaryKey())
-                    || (field.getPrimaryKeyPos() != null && field.getPrimaryKeyPos() > 0)) {
-                builder.addWarning(
-                        "NEW_FIELD_PRIMARY_KEY_IGNORED",
-                        fieldName,
-                        "Paimon 1.3.2 does not support altering primary keys via ADD COLUMN; adding as regular nullable column");
-            }
-            if (field.getDefaultValue() != null) {
-                builder.addWarning(
-                        "NEW_FIELD_DEFAULT_VALUE_IGNORED",
-                        fieldName,
-                        "Ignoring defaultValue on ADD COLUMN (Paimon 1.3.2 does not backfill historical reads and DefaultValueRow conflicts with Deduplicate explicit-null checks)");
-            }
-
+            // Check replay / duplicate BEFORE emitting add-only warnings so an already-existing
+            // column does not log misleading "adding as regular column" messages.
             DataType existingType =
                     existingFields.containsKey(fieldName)
                             ? existingFields.get(fieldName).type()
@@ -137,6 +131,26 @@ public final class PaimonSchemaEvolutionPlanner {
                                     + nullableType.asSQLString());
                 }
                 continue;
+            }
+
+            if (!rawType.isNullable()) {
+                builder.addWarning(
+                        "NEW_FIELD_NOT_NULL_RELAXED",
+                        fieldName,
+                        "Paimon 1.3.2 forbids NOT NULL on ADD COLUMN; relaxed to nullable");
+            }
+            if (Boolean.TRUE.equals(field.getPrimaryKey())
+                    || (field.getPrimaryKeyPos() != null && field.getPrimaryKeyPos() > 0)) {
+                builder.addWarning(
+                        "NEW_FIELD_PRIMARY_KEY_IGNORED",
+                        fieldName,
+                        "Paimon 1.3.2 does not support altering primary keys via ADD COLUMN; adding as regular nullable column");
+            }
+            if (field.getDefaultValue() != null) {
+                builder.addWarning(
+                        "NEW_FIELD_DEFAULT_VALUE_IGNORED",
+                        fieldName,
+                        "Ignoring defaultValue on ADD COLUMN (Paimon 1.3.2 does not backfill historical reads and DefaultValueRow conflicts with Deduplicate explicit-null checks)");
             }
 
             builder.addChange(SchemaChange.addColumn(fieldName, nullableType, field.getComment()));
@@ -199,7 +213,7 @@ public final class PaimonSchemaEvolutionPlanner {
         // Branch A: standard rename
         if (oldField != null && newField == null) {
             Optional<PaimonTableKeyRoles.Restriction> restriction =
-                    keyRoles.renameRestriction(before);
+                    keyRoles.renameRestriction(before, after);
             if (restriction.isPresent()) {
                 recordIncompatible(
                         builder,

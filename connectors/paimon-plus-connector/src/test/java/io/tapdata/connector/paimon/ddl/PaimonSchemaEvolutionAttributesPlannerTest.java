@@ -230,4 +230,35 @@ class PaimonSchemaEvolutionAttributesPlannerTest {
         assertFalse(skipMissing.requiresCatalogAlter());
         assertEquals("ALTER_FIELD_NOT_FOUND", skipMissing.warnings().get(0).reasonCode());
     }
+
+    @Test
+    void commentClearingAndBlankDataTypeAfterMustBeHandledCleanly() {
+        TableSchema schema = baseSchema();
+        PaimonTableKeyRoles roles = PaimonTableKeyRoles.from(schema, null, false);
+
+        TapAlterFieldAttributesEvent clearCommentNull =
+                new TapAlterFieldAttributesEvent()
+                        .fieldName("note")
+                        .comment(new ValueChange<>("old note", null))
+                        .dataType(new ValueChange<>("varchar(50)", "   "));
+        PaimonSchemaEvolutionPlan planNull =
+                PaimonSchemaEvolutionPlanner.planAlterFieldAttributes(
+                        clearCommentNull, schema, roles, PaimonIncompatibleDdlPolicy.FAIL);
+        assertFalse(planNull.hasViolations());
+        assertEquals(1, planNull.changes().size());
+        SchemaChange.UpdateColumnComment cleared =
+                (SchemaChange.UpdateColumnComment) planNull.changes().get(0);
+        assertEquals(null, cleared.newDescription());
+
+        TapAlterFieldAttributesEvent clearCommentEmpty =
+                new TapAlterFieldAttributesEvent()
+                        .fieldName("note")
+                        .comment(new ValueChange<>("old note", ""));
+        PaimonSchemaEvolutionPlan planEmpty =
+                PaimonSchemaEvolutionPlanner.planAlterFieldAttributes(
+                        clearCommentEmpty, schema, roles, PaimonIncompatibleDdlPolicy.FAIL);
+        assertEquals(1, planEmpty.changes().size());
+        assertEquals(
+                "", ((SchemaChange.UpdateColumnComment) planEmpty.changes().get(0)).newDescription());
+    }
 }

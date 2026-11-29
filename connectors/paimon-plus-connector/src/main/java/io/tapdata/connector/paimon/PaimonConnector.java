@@ -84,6 +84,8 @@ public class PaimonConnector extends ConnectorBase {
         if (MapUtils.isNotEmpty(nodeConfig)) {
             nodeConfig.remove("database");
             paimonConfig.load(nodeConfig);
+        }
+        if (MapUtils.isNotEmpty(connectionContext.getTableNodeConfig())) {
             paimonConfig.setTableConfig(connectionContext.getTableNodeConfig());
         }
         // Initialize Paimon service

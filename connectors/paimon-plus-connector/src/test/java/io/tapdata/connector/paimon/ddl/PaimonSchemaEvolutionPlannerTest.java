@@ -256,4 +256,65 @@ class PaimonSchemaEvolutionPlannerTest {
         assertTrue(missingPlan.hasViolations());
         assertEquals("RENAME_SOURCE_NOT_FOUND", missingPlan.violations().get(0).reasonCode());
     }
+
+    @Test
+    void planNewFieldsMustRejectNullOrBlankDataTypeAndHandleInEventDuplicatesCleanly() {
+        TableSchema schema = baseSchema();
+        PaimonTableKeyRoles roles = PaimonTableKeyRoles.from(schema, null, false);
+
+        TapNewFieldEvent missingTypes =
+                new TapNewFieldEvent()
+                        .field(new TapField("col_null", null))
+                        .field(new TapField("col_blank", "   "));
+        PaimonSchemaEvolutionPlan failMissing =
+                PaimonSchemaEvolutionPlanner.planNewFields(
+                        missingTypes, schema, roles, PaimonIncompatibleDdlPolicy.FAIL);
+        assertTrue(failMissing.hasViolations());
+        assertEquals(2, failMissing.violations().size());
+        assertTrue(
+                failMissing.violations().stream()
+                        .allMatch(v -> "INVALID_DATA_TYPE".equals(v.reasonCode())));
+
+        // Duplicate identical column within one event -> add once, skip second cleanly
+        TapNewFieldEvent dupIdentical =
+                new TapNewFieldEvent()
+                        .field(new TapField("dup_col", "INT"))
+                        .field(new TapField("dup_col", "INT"));
+        PaimonSchemaEvolutionPlan dupOk =
+                PaimonSchemaEvolutionPlanner.planNewFields(
+                        dupIdentical, schema, roles, PaimonIncompatibleDdlPolicy.FAIL);
+        assertFalse(dupOk.hasViolations());
+        assertEquals(1, dupOk.changes().size());
+        assertEquals(
+                "ADD_COLUMN_ALREADY_EXISTS_IDEMPOTENT_SKIP",
+                dupOk.warnings().get(0).reasonCode());
+
+        // Duplicate conflicting column within one event -> FAIL rejects whole event
+        TapNewFieldEvent dupConflict =
+                new TapNewFieldEvent()
+                        .field(new TapField("dup_col", "INT"))
+                        .field(new TapField("dup_col", "STRING"));
+        PaimonSchemaEvolutionPlan dupBad =
+                PaimonSchemaEvolutionPlanner.planNewFields(
+                        dupConflict, schema, roles, PaimonIncompatibleDdlPolicy.FAIL);
+        assertTrue(dupBad.hasViolations());
+        assertTrue(dupBad.changes().isEmpty());
+        assertEquals("ADD_COLUMN_TYPE_CONFLICT", dupBad.violations().get(0).reasonCode());
+
+        // Replay of NOT NULL + defaultValue column must NOT emit misleading add-only warnings
+        TapField replayNotNull = new TapField("amount", "INT");
+        replayNotNull.setNullable(false);
+        replayNotNull.setDefaultValue(0);
+        replayNotNull.setPrimaryKey(true);
+        PaimonSchemaEvolutionPlan replayPlan =
+                PaimonSchemaEvolutionPlanner.planNewFields(
+                        new TapNewFieldEvent().field(replayNotNull),
+                        schema,
+                        roles,
+                        PaimonIncompatibleDdlPolicy.FAIL);
+        assertEquals(1, replayPlan.warnings().size());
+        assertEquals(
+                "ADD_COLUMN_ALREADY_EXISTS_IDEMPOTENT_SKIP",
+                replayPlan.warnings().get(0).reasonCode());
+    }
 }

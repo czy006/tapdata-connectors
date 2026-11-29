@@ -72,6 +72,35 @@ class PaimonIncompatibleDdlPolicyTest {
     }
 
     @Test
+    void resolveMustHandleNullTableNameNullDataMapConcurrentMapAndBlankTableFallback() {
+        PaimonConfig config = new PaimonConfig();
+        config.setWarehouse("/tmp/warehouse");
+        config.setStorageType("local");
+        config.setIncompatibleDdlPolicy("SKIP");
+
+        // ConcurrentHashMap throws NPE on containsKey(null); blank per-table value must fall back to node SKIP
+        Map<String, DataMap> concurrent = new java.util.concurrent.ConcurrentHashMap<>();
+        DataMap blankOverride = new DataMap();
+        blankOverride.put("incompatibleDdlPolicy", "   ");
+        concurrent.put("orders", blankOverride);
+        config.setTableConfig(concurrent);
+
+        assertEquals(
+                PaimonIncompatibleDdlPolicy.SKIP, config.resolveIncompatibleDdlPolicy(null));
+        assertEquals(
+                PaimonIncompatibleDdlPolicy.SKIP, config.resolveIncompatibleDdlPolicy("orders"));
+        assertEquals(
+                PaimonIncompatibleDdlPolicy.SKIP, config.resolveIncompatibleDdlPolicy("other"));
+
+        // Null DataMap value inside HashMap must also fall back cleanly without NPE
+        Map<String, DataMap> nullableMap = new HashMap<>();
+        nullableMap.put("orders", null);
+        config.setTableConfig(nullableMap);
+        assertEquals(
+                PaimonIncompatibleDdlPolicy.SKIP, config.resolveIncompatibleDdlPolicy("orders"));
+    }
+
+    @Test
     void configValidateAndLoadMustRejectInvalidNodeAndTablePolicyValues() {
         PaimonConfig nodeInvalid = new PaimonConfig();
         nodeInvalid.setWarehouse("/tmp/warehouse");

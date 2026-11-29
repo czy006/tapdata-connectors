@@ -2,6 +2,7 @@ package io.tapdata.connector.paimon.config;
 
 import io.tapdata.common.CommonDbConfig;
 import io.tapdata.connector.paimon.util.PaimonSpillDirCleaner;
+import io.tapdata.entity.utils.DataMap;
 import io.tapdata.kit.EmptyKit;
 import org.apache.paimon.table.BucketMode;
 
@@ -568,22 +569,18 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
                 : incompatibleDdlPolicy;
     }
 
-    public String getIncompatibleDdlPolicy(String key) {
-        Object value =
-                getTableConfigValue(
-                        key,
-                        PaimonIncompatibleDdlPolicy.CONFIG_KEY,
-                        getIncompatibleDdlPolicy());
-        return PaimonIncompatibleDdlPolicy.parseObject(value).name();
-    }
-
     public PaimonIncompatibleDdlPolicy resolveIncompatibleDdlPolicy(String tableName) {
-        Object value =
-                getTableConfigValue(
-                        tableName,
-                        PaimonIncompatibleDdlPolicy.CONFIG_KEY,
-                        getIncompatibleDdlPolicy());
-        return PaimonIncompatibleDdlPolicy.parseObject(value);
+        if (tableName != null && getTableConfig() != null) {
+            DataMap tableProps = getTableConfig().get(tableName);
+            Object raw =
+                    tableProps == null
+                            ? null
+                            : tableProps.get(PaimonIncompatibleDdlPolicy.CONFIG_KEY);
+            if (raw != null && !(raw instanceof String && ((String) raw).trim().isEmpty())) {
+                return PaimonIncompatibleDdlPolicy.parseObject(raw);
+            }
+        }
+        return PaimonIncompatibleDdlPolicy.parse(getIncompatibleDdlPolicy());
     }
 
     public void setIncompatibleDdlPolicy(String incompatibleDdlPolicy) {

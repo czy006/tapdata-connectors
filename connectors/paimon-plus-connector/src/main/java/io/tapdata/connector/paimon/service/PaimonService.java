@@ -286,6 +286,20 @@ public class PaimonService implements AutoCloseable, PaimonTableDdlHost {
         return Boolean.TRUE.equals(config.getHashKey(tableName));
     }
 
+    @Override
+    public Collection<String> cachedSourcePrimaryKeys(String tableName) {
+        if (tableName == null) {
+            return Collections.emptyList();
+        }
+        Collection<String> cached = primaryKeyMap.get(tableName);
+        return cached == null ? Collections.emptyList() : Collections.unmodifiableCollection(cached);
+    }
+
+    @Override
+    public void recordSchemaEvolutionFailure(Throwable failure) {
+        recordStickyFailure(failure);
+    }
+
     /**
      * Initialize Paimon catalog
      *
@@ -1063,7 +1077,10 @@ public class PaimonService implements AutoCloseable, PaimonTableDdlHost {
                                 drainSucceeded,
                                 () -> catalog.alterTable(identifier, changes, false));
             }
-            if (drainSucceeded[0] && !stopController.isRetained() && !stopController.expired()) {
+            if (ddlFailure == null
+                    && drainSucceeded[0]
+                    && !stopController.isRetained()
+                    && !stopController.expired()) {
                 executeCallbacks(ready, false);
             }
             asyncCommitScheduler.stateChanged();

@@ -255,7 +255,12 @@ class PaimonSchemaEvolutionBucketAndHashKeyIntegrationTest {
             assertEquals(5_000_000_000L, rows.get(0).get("qty"));
             assertEquals(77, rows.get(0).get("extra"));
 
-            // Renaming a source PK column (k3) must be blocked to preserve deterministic hash ordering
+            // Mirror real TapData Engine order (HazelcastTargetPdkBaseNode:1124 / DDLSchemaHandler:89-100):
+            // tapTable ALREADY has k3 replaced by z3 BEFORE alterFieldName is invoked.
+            TapField renamedSourcePk = table.getNameFieldMap().remove("k3");
+            renamedSourcePk.setName("z3");
+            table.getNameFieldMap().put("z3", renamedSourcePk);
+
             TapAlterFieldNameEvent renameSourcePk =
                     new TapAlterFieldNameEvent().nameChange(new ValueChange<>("k3", "z3"));
             renameSourcePk.setTableId("wide_orders");
@@ -268,6 +273,36 @@ class PaimonSchemaEvolutionBucketAndHashKeyIntegrationTest {
                                             .alterFieldName(h.context, renameSourcePk));
             assertEquals("RENAME_HASH_KEY_SOURCE_UNSUPPORTED", ex.reasonCode());
             assertThrows(PaimonSchemaEvolutionException.class, h::close);
+        }
+
+        // Also verify fresh service restart (empty primaryKeyMap cache) with post-rename TapTable!
+        try (BucketHarness hFresh =
+                new BucketHarness(
+                        wh,
+                        "dynamic",
+                        1,
+                        null,
+                        Collections.emptyList(),
+                        true,
+                        PaimonIncompatibleDdlPolicy.FAIL)) {
+            TapTable postRenameTable = widePrimaryKeyTable("wide_orders");
+            TapField renamedPk = postRenameTable.getNameFieldMap().remove("k3");
+            renamedPk.setName("z3");
+            postRenameTable.getNameFieldMap().put("z3", renamedPk);
+            hFresh.registerTable(postRenameTable);
+
+            TapAlterFieldNameEvent renameSourcePk =
+                    new TapAlterFieldNameEvent().nameChange(new ValueChange<>("k3", "z3"));
+            renameSourcePk.setTableId("wide_orders");
+            PaimonSchemaEvolutionException ex =
+                    assertThrows(
+                            PaimonSchemaEvolutionException.class,
+                            () ->
+                                    hFresh.functions
+                                            .getAlterFieldNameFunction()
+                                            .alterFieldName(hFresh.context, renameSourcePk));
+            assertEquals("RENAME_HASH_KEY_SOURCE_UNSUPPORTED", ex.reasonCode());
+            assertThrows(PaimonSchemaEvolutionException.class, hFresh::close);
         }
     }
 

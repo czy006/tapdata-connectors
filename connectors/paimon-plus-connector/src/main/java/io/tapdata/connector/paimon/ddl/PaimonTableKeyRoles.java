@@ -3,6 +3,8 @@ package io.tapdata.connector.paimon.ddl;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.fileindex.FileIndexOptions;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.BigIntType;
@@ -49,6 +51,7 @@ public final class PaimonTableKeyRoles {
     private final String rowKindField;
     private final Set<String> sequenceFields;
     private final String recordLevelTimeField;
+    private final Set<String> fileIndexFields;
 
     private PaimonTableKeyRoles(
             Set<String> primaryKeys,
@@ -58,7 +61,8 @@ public final class PaimonTableKeyRoles {
             Set<String> hashKeySourcePrimaryKeys,
             String rowKindField,
             Set<String> sequenceFields,
-            String recordLevelTimeField) {
+            String recordLevelTimeField,
+            Set<String> fileIndexFields) {
         this.primaryKeys = Collections.unmodifiableSet(new LinkedHashSet<>(primaryKeys));
         this.partitionKeys = Collections.unmodifiableSet(new LinkedHashSet<>(partitionKeys));
         this.bucketKeys = Collections.unmodifiableSet(new LinkedHashSet<>(bucketKeys));
@@ -68,10 +72,19 @@ public final class PaimonTableKeyRoles {
         this.rowKindField = rowKindField;
         this.sequenceFields = Collections.unmodifiableSet(new LinkedHashSet<>(sequenceFields));
         this.recordLevelTimeField = recordLevelTimeField;
+        this.fileIndexFields = Collections.unmodifiableSet(new LinkedHashSet<>(fileIndexFields));
     }
 
     public static PaimonTableKeyRoles from(
             TableSchema tableSchema, TapTable tapTable, boolean hashKeyEnabled) {
+        return from(tableSchema, tapTable, Collections.emptyList(), hashKeyEnabled);
+    }
+
+    public static PaimonTableKeyRoles from(
+            TableSchema tableSchema,
+            TapTable tapTable,
+            Collection<String> cachedSourcePrimaryKeys,
+            boolean hashKeyEnabled) {
         Objects.requireNonNull(tableSchema, "tableSchema");
         CoreOptions options = CoreOptions.fromMap(tableSchema.options());
 
@@ -91,21 +104,30 @@ public final class PaimonTableKeyRoles {
         boolean schemaIndicatesSyntheticKey =
                 primaryKeys.contains(HASH_KEY_COLUMN)
                         || tableSchema.options().containsKey(HASH_KEY_VERSION_OPTION);
-        Collection<String> sourcePks =
-                (schemaIndicatesSyntheticKey || hashKeyEnabled)
-                        ? extractSourcePrimaryKeys(tapTable)
-                        : Collections.emptyList();
+        Set<String> combinedSourcePks = new LinkedHashSet<>();
+        if (schemaIndicatesSyntheticKey || hashKeyEnabled) {
+            if (cachedSourcePrimaryKeys != null) {
+                for (String key : cachedSourcePrimaryKeys) {
+                    if (key != null && !key.trim().isEmpty()) {
+                        combinedSourcePks.add(key);
+                    }
+                }
+            }
+            combinedSourcePks.addAll(extractSourcePrimaryKeys(tapTable));
+        }
         boolean syntheticHashKeyTable =
                 schemaIndicatesSyntheticKey
-                        || (hashKeyEnabled && sourcePks.size() > HASH_KEY_PRIMARY_KEY_THRESHOLD);
+                        || (hashKeyEnabled
+                                && combinedSourcePks.size() > HASH_KEY_PRIMARY_KEY_THRESHOLD);
         Set<String> hashKeySourcePrimaryKeys = new LinkedHashSet<>();
         if (syntheticHashKeyTable) {
-            hashKeySourcePrimaryKeys.addAll(sourcePks);
+            hashKeySourcePrimaryKeys.addAll(combinedSourcePks);
         }
 
         String rowKindField = options.rowkindField().orElse(null);
         Set<String> sequenceFields = new LinkedHashSet<>(options.sequenceField());
         String recordLevelTimeField = options.recordLevelTimeField();
+        Set<String> fileIndexFields = extractFileIndexFields(options);
 
         return new PaimonTableKeyRoles(
                 primaryKeys,
@@ -115,7 +137,8 @@ public final class PaimonTableKeyRoles {
                 hashKeySourcePrimaryKeys,
                 rowKindField,
                 sequenceFields,
-                recordLevelTimeField);
+                recordLevelTimeField,
+                fileIndexFields);
     }
 
     public static boolean isReservedColumnName(String fieldName) {
@@ -163,40 +186,68 @@ public final class PaimonTableKeyRoles {
         return fieldName != null && fieldName.equals(recordLevelTimeField);
     }
 
+    public boolean isFileIndexField(String fieldName) {
+        return fieldName != null && fileIndexFields.contains(fieldName);
+    }
+
     public Optional<Restriction> renameRestriction(String fieldName) {
-        if (isPartitionKey(fieldName)) {
+        return renameRestriction(fieldName, null);
+    }
+
+    /**
+     * Checks rename restrictions for {@code before -> after}.
+     *
+     * <p>TapData Engine mutates {@code tapTable} in memory BEFORE calling target
+     * {@code alterFieldName} ({@code HazelcastTargetPdkBaseNode.java:1124},
+     * {@code DDLSchemaHandler.java:89-100}), so a renamed source PK in a {@code _hash_key} table
+     * may already appear under {@code after} rather than {@code before}. Checking both
+     * {@code before} and {@code after} against {@code hashKeySourcePrimaryKeys} — and failing
+     * closed when a synthetic-key table has unknown source PK metadata — closes that bypass.
+     */
+    public Optional<Restriction> renameRestriction(String before, String after) {
+        if (isPartitionKey(before)) {
             return Optional.of(
                     new Restriction(
                             "RENAME_PARTITION_KEY_UNSUPPORTED",
-                            "Paimon 1.3.2 forbids renaming partition key column: " + fieldName));
+                            "Paimon 1.3.2 forbids renaming partition key column: " + before));
         }
-        if (HASH_KEY_COLUMN.equals(fieldName) || isHashKeySourcePrimaryKey(fieldName)) {
+        if (HASH_KEY_COLUMN.equals(before)
+                || isHashKeySourcePrimaryKey(before)
+                || isHashKeySourcePrimaryKey(after)) {
             return Optional.of(
                     new Restriction(
                             "RENAME_HASH_KEY_SOURCE_UNSUPPORTED",
                             "Renaming synthetic _hash_key or its source primary-key column breaks deterministic hash ordering: "
-                                    + fieldName));
+                                    + before));
         }
-        if (isPrimaryKey(fieldName)) {
+        if (syntheticHashKeyTable && hashKeySourcePrimaryKeys.isEmpty()) {
+            return Optional.of(
+                    new Restriction(
+                            "RENAME_HASH_KEY_SOURCE_UNKNOWN",
+                            "Cannot safely rename column '"
+                                    + before
+                                    + "' on synthetic _hash_key table without source primary-key metadata"));
+        }
+        if (isPrimaryKey(before)) {
             return Optional.of(
                     new Restriction(
                             "RENAME_PRIMARY_KEY_UNSUPPORTED",
                             "Renaming physical primary-key column is blocked to preserve routing and merge identity: "
-                                    + fieldName));
+                                    + before));
         }
-        if (isBucketKey(fieldName)) {
+        if (isBucketKey(before)) {
             return Optional.of(
                     new Restriction(
                             "RENAME_BUCKET_KEY_UNSUPPORTED",
                             "Renaming bucket-key column is blocked to preserve bucket routing: "
-                                    + fieldName));
+                                    + before));
         }
-        if (isRowKindField(fieldName) || isRecordLevelTimeField(fieldName)) {
+        if (isRowKindField(before) || isRecordLevelTimeField(before) || isFileIndexField(before)) {
             return Optional.of(
                     new Restriction(
                             "RENAME_SPECIAL_OPTION_FIELD_UNSUPPORTED",
-                            "Paimon 1.3.2 SchemaManager#applyRenameColumnsToOptions does not rewrite rowkind.field or record-level.time-field: "
-                                    + fieldName));
+                            "Paimon 1.3.2 SchemaManager#applyRenameColumnsToOptions does not rewrite rowkind.field, record-level.time-field, or file-index.*.columns: "
+                                    + before));
         }
         return Optional.empty();
     }
@@ -216,6 +267,14 @@ public final class PaimonTableKeyRoles {
                             "Changing synthetic _hash_key or source primary-key column type can break encoded key identity: "
                                     + fieldName));
         }
+        if (syntheticHashKeyTable && hashKeySourcePrimaryKeys.isEmpty()) {
+            return Optional.of(
+                    new Restriction(
+                            "ALTER_HASH_KEY_SOURCE_UNKNOWN",
+                            "Cannot safely alter column type '"
+                                    + fieldName
+                                    + "' on synthetic _hash_key table without source primary-key metadata"));
+        }
         if (isPrimaryKey(fieldName)) {
             return Optional.of(
                     new Restriction(
@@ -227,6 +286,13 @@ public final class PaimonTableKeyRoles {
                     new Restriction(
                             "ALTER_BUCKET_KEY_TYPE_UNSUPPORTED",
                             "Changing bucket-key column type alters binary hash routing: "
+                                    + fieldName));
+        }
+        if (isSequenceField(fieldName) && targetType.is(DataTypeFamily.CHARACTER_STRING)) {
+            return Optional.of(
+                    new Restriction(
+                            "ALTER_SEQUENCE_FIELD_TYPE_UNSUPPORTED",
+                            "Converting sequence.field to character string breaks numeric/temporal merge ordering: "
                                     + fieldName));
         }
         if (isRowKindField(fieldName) && !targetType.is(DataTypeFamily.CHARACTER_STRING)) {
@@ -243,6 +309,37 @@ public final class PaimonTableKeyRoles {
                                     + fieldName));
         }
         return Optional.empty();
+    }
+
+    private static Set<String> extractFileIndexFields(CoreOptions options) {
+        Set<String> indexed = new LinkedHashSet<>();
+        try {
+            FileIndexOptions fileIndexOptions = options.indexColumnsOptions();
+            for (Map.Entry<FileIndexOptions.Column, Map<String, Options>> entry :
+                    fileIndexOptions.entrySet()) {
+                String columnName = entry.getKey().getColumnName();
+                if (columnName != null && !columnName.trim().isEmpty()) {
+                    indexed.add(columnName.trim());
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to direct scan of file-index.<type>.columns if any custom option is malformed.
+            String prefix = FileIndexOptions.FILE_INDEX + ".";
+            String suffix = "." + FileIndexOptions.COLUMNS;
+            for (Map.Entry<String, String> entry : options.toMap().entrySet()) {
+                String key = entry.getKey();
+                if (key.startsWith(prefix) && key.endsWith(suffix) && entry.getValue() != null) {
+                    for (String part : entry.getValue().split(",")) {
+                        String trimmed = part.trim();
+                        if (!trimmed.isEmpty()) {
+                            int nested = trimmed.indexOf('[');
+                            indexed.add(nested > 0 ? trimmed.substring(0, nested) : trimmed);
+                        }
+                    }
+                }
+            }
+        }
+        return indexed;
     }
 
     private static boolean isValidRecordLevelTimeType(DataType dataType) {

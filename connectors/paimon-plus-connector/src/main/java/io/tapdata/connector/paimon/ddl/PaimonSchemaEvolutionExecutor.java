@@ -82,7 +82,8 @@ public final class PaimonSchemaEvolutionExecutor {
         if (handleMissingTableId("TapAlterFieldAttributesEvent", tableName, log)) {
             return;
         }
-        if (PaimonSchemaEvolutionPlanner.isPrimaryKeyChangeOnly(event)) {
+        if (!PaimonSchemaEvolutionPlanner.isBlank(event.getFieldName())
+                && PaimonSchemaEvolutionPlanner.isPrimaryKeyChangeOnly(event)) {
             String tableKey = host.database() + "." + tableName;
             PaimonIncompatibleDdlPolicy policy = host.incompatibleDdlPolicy(tableName);
             warn(
@@ -129,7 +130,11 @@ public final class PaimonSchemaEvolutionExecutor {
                     }
 
                     PaimonTableKeyRoles roles =
-                            PaimonTableKeyRoles.from(liveSchema, tapTable, hashKeyEnabled);
+                            PaimonTableKeyRoles.from(
+                                    liveSchema,
+                                    tapTable,
+                                    host.cachedSourcePrimaryKeys(tableName),
+                                    hashKeyEnabled);
                     PaimonSchemaEvolutionPlan plan = supplier.plan(liveSchema, roles, policy);
                     emitWarnings(log, eventName, tableKey, policy, plan.warnings());
 
@@ -159,7 +164,10 @@ public final class PaimonSchemaEvolutionExecutor {
             warn(log, eventName, tableKey, null, policy, "INVALID_TABLE_ID", detail);
             return true;
         }
-        throw new PaimonSchemaEvolutionException("INVALID_TABLE_ID", tableKey, null, detail);
+        PaimonSchemaEvolutionException exception =
+                new PaimonSchemaEvolutionException("INVALID_TABLE_ID", tableKey, null, detail);
+        host.recordSchemaEvolutionFailure(exception);
+        throw exception;
     }
 
     private static PaimonSchemaEvolutionException buildException(

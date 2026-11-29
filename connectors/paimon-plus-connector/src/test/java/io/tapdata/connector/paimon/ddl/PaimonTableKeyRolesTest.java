@@ -231,4 +231,97 @@ class PaimonTableKeyRolesTest {
         assertTrue(roles.isHashKeySourcePrimaryKey("k1"));
         assertTrue(roles.isHashKeySourcePrimaryKey("k6"));
     }
+
+    @Test
+    void mustDetectPostRenameTapTableAndCachedSourcePksAndFailClosedWhenUnknown() {
+        Schema.Builder builder = Schema.newBuilder().column("_hash_key", DataTypes.VARCHAR(32).notNull());
+        for (int i = 1; i <= 6; i++) {
+            builder.column("k" + i, DataTypes.INT());
+        }
+        builder.column("note", DataTypes.STRING());
+        builder.primaryKey("_hash_key");
+        builder.option("tapdata.hash-key.encoding-version", "2");
+        TableSchema tableSchema = TableSchema.create(0L, builder.build());
+
+        // Simulate real TapData Engine order: tapTable ALREADY renamed k3 -> z3 before alterFieldName
+        TapTable postRenameTable = new TapTable("wide_pk");
+        for (int i = 1; i <= 6; i++) {
+            String name = (i == 3) ? "z3" : "k" + i;
+            postRenameTable.add(new TapField(name, "INT").primaryKeyPos(i));
+        }
+        postRenameTable.add(new TapField("note", "STRING"));
+
+        PaimonTableKeyRoles postRenameRoles =
+                PaimonTableKeyRoles.from(tableSchema, postRenameTable, true);
+        assertEquals(
+                "RENAME_HASH_KEY_SOURCE_UNSUPPORTED",
+                postRenameRoles
+                        .renameRestriction("k3", "z3")
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+        assertFalse(postRenameRoles.renameRestriction("note", "memo").isPresent());
+
+        // Cached pre-DDL source PKs protect k3 even when tapTable is absent
+        PaimonTableKeyRoles cachedRoles =
+                PaimonTableKeyRoles.from(
+                        tableSchema,
+                        null,
+                        Arrays.asList("k1", "k2", "k3", "k4", "k5", "k6"),
+                        true);
+        assertEquals(
+                "RENAME_HASH_KEY_SOURCE_UNSUPPORTED",
+                cachedRoles
+                        .renameRestriction("k3", "z3")
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+
+        // Fail closed when synthetic _hash_key table has neither cached nor TapTable source PK metadata
+        PaimonTableKeyRoles unknownRoles = PaimonTableKeyRoles.from(tableSchema, null, true);
+        assertEquals(
+                "RENAME_HASH_KEY_SOURCE_UNKNOWN",
+                unknownRoles
+                        .renameRestriction("k3", "z3")
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+        assertEquals(
+                "ALTER_HASH_KEY_SOURCE_UNKNOWN",
+                unknownRoles
+                        .typeUpdateRestriction("k3", DataTypes.BIGINT())
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+    }
+
+    @Test
+    void mustProtectSequenceFieldOrderAndFileIndexColumns() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("seq_no", DataTypes.INT())
+                        .column("code", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option(CoreOptions.SEQUENCE_FIELD.key(), "seq_no")
+                        .option("file-index.bloom-filter.columns", "code")
+                        .build();
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        PaimonTableKeyRoles roles = PaimonTableKeyRoles.from(tableSchema, null, false);
+
+        assertTrue(roles.isSequenceField("seq_no"));
+        assertTrue(roles.isFileIndexField("code"));
+
+        // Numeric widening on sequence.field preserves numeric ordering -> allowed
+        assertFalse(roles.typeUpdateRestriction("seq_no", DataTypes.BIGINT()).isPresent());
+        // Converting sequence.field to STRING breaks numeric ordering ("10" < "9") -> blocked
+        assertEquals(
+                "ALTER_SEQUENCE_FIELD_TYPE_UNSUPPORTED",
+                roles.typeUpdateRestriction("seq_no", DataTypes.STRING())
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+
+        // Renaming file-index column would crash SchemaValidation -> blocked cleanly
+        assertEquals(
+                "RENAME_SPECIAL_OPTION_FIELD_UNSUPPORTED",
+                roles.renameRestriction("code", "code_v2")
+                        .orElseThrow(AssertionError::new)
+                        .reasonCode());
+    }
 }

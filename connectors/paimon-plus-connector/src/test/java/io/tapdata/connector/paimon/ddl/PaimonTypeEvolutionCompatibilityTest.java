@@ -276,4 +276,68 @@ class PaimonTypeEvolutionCompatibilityTest {
                 PaimonTypeEvolutionCompatibility.isExistingCompatibleWithReplay(
                         DataTypes.STRING(), DataTypes.INT(), true));
     }
+
+    @Test
+    void additionalBoundaryCasesMustMatchLosslessWideningContract() {
+        // Exact integer-digit boundaries for INT/BIGINT -> DECIMAL
+        assertEquals(
+                Decision.COMPATIBLE_WIDEN,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.INT(), DataTypes.DECIMAL(10, 0), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.INT(), DataTypes.DECIMAL(9, 0), false)
+                        .decision());
+        assertEquals(
+                Decision.COMPATIBLE_WIDEN,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.BIGINT(), DataTypes.DECIMAL(19, 0), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.BIGINT(), DataTypes.DECIMAL(18, 0), false)
+                        .decision());
+
+        // Lossy cross-family numeric/temporal/binary conversions rejected
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.FLOAT(), DataTypes.DECIMAL(38, 10), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.DECIMAL(10, 2), DataTypes.DOUBLE(), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.DATE(), DataTypes.TIMESTAMP(6), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.BINARY(8), DataTypes.BINARY(16), false)
+                        .decision());
+        assertEquals(
+                Decision.INCOMPATIBLE,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.VARBINARY(16), DataTypes.BINARY(16), false)
+                        .decision());
+
+        // TIME(3) and TIMESTAMP(0) -> STRING allowed when explicit casting is enabled
+        assertEquals(
+                Decision.COMPATIBLE_WIDEN,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.TIME(3), DataTypes.STRING(), false)
+                        .decision());
+        assertEquals(
+                Decision.COMPATIBLE_WIDEN,
+                PaimonTypeEvolutionCompatibility.analyze(
+                                DataTypes.TIMESTAMP(0), DataTypes.STRING(), false)
+                        .decision());
+    }
 }

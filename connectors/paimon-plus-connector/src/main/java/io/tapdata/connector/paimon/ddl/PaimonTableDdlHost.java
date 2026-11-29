@@ -3,6 +3,8 @@ package io.tapdata.connector.paimon.ddl;
 import io.tapdata.connector.paimon.config.PaimonIncompatibleDdlPolicy;
 import org.apache.paimon.schema.TableSchema;
 
+import java.util.Collection;
+
 /**
  * Narrow lifecycle host seam implemented by {@code PaimonService}.
  *
@@ -17,6 +19,15 @@ public interface PaimonTableDdlHost {
     PaimonIncompatibleDdlPolicy incompatibleDdlPolicy(String tableName);
 
     boolean isHashKeyEnabled(String tableName);
+
+    /**
+     * Returns any cached pre-DDL source primary keys retained by the host for {@code tableName}
+     * (may be {@code null} or empty before the first write).
+     */
+    Collection<String> cachedSourcePrimaryKeys(String tableName);
+
+    /** Records a fatal schema-evolution failure as a sticky fence on the host. */
+    void recordSchemaEvolutionFailure(Throwable failure);
 
     /**
      * Executes one schema-evolution lifecycle turn under the table's commit lock.
