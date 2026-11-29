@@ -4,6 +4,7 @@ import io.tapdata.connector.paimon.config.PaimonIncompatibleDdlPolicy;
 import io.tapdata.connector.paimon.exception.PaimonFatalWriteException;
 import io.tapdata.connector.paimon.schema.PaimonDataTypeConverter;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.schema.TapField;
@@ -276,6 +277,195 @@ public final class PaimonSchemaEvolutionPlanner {
                 "RENAME_SOURCE_NOT_FOUND",
                 before,
                 "Neither source column '" + before + "' nor target column '" + after + "' exists in Paimon schema");
+        return builder.build();
+    }
+
+    public static boolean isPrimaryKeyChangeOnly(TapAlterFieldAttributesEvent event) {
+        if (event == null || event.getPrimaryChange() == null) {
+            return false;
+        }
+        return event.getDataTypeChange() == null
+                && event.getNullableChange() == null
+                && event.getCommentChange() == null
+                && event.getDefaultChange() == null
+                && event.getCheckChange() == null
+                && event.getConstraintChange() == null;
+    }
+
+    public static boolean hasNoAttributeChanges(TapAlterFieldAttributesEvent event) {
+        if (event == null) {
+            return true;
+        }
+        return event.getDataTypeChange() == null
+                && event.getNullableChange() == null
+                && event.getCommentChange() == null
+                && event.getDefaultChange() == null
+                && event.getPrimaryChange() == null
+                && event.getCheckChange() == null
+                && event.getConstraintChange() == null;
+    }
+
+    public static PaimonSchemaEvolutionPlan planAlterFieldAttributes(
+            TapAlterFieldAttributesEvent event,
+            TableSchema liveSchema,
+            PaimonTableKeyRoles keyRoles,
+            PaimonIncompatibleDdlPolicy policy) {
+        Objects.requireNonNull(liveSchema, "liveSchema");
+        Objects.requireNonNull(keyRoles, "keyRoles");
+        Objects.requireNonNull(policy, "policy");
+
+        PaimonSchemaEvolutionPlan.Builder builder = PaimonSchemaEvolutionPlan.builder();
+        if (event == null || isBlank(event.getFieldName())) {
+            recordIncompatible(
+                    builder,
+                    policy,
+                    "INVALID_FIELD_NAME",
+                    null,
+                    "TapAlterFieldAttributesEvent is missing fieldName");
+            return builder.build();
+        }
+        if (hasNoAttributeChanges(event)) {
+            return PaimonSchemaEvolutionPlan.empty();
+        }
+
+        String fieldName = event.getFieldName();
+        if (isPrimaryKeyChangeOnly(event)) {
+            builder.addWarning(
+                    "ALTER_PRIMARY_KEY_UNSUPPORTED",
+                    fieldName,
+                    "Paimon 1.3.2 does not support altering primary key definitions; ignoring primaryChange");
+            return builder.build();
+        }
+
+        Map<String, DataField> existingFields = indexFields(liveSchema.fields());
+        DataField currentField = existingFields.get(fieldName);
+        if (currentField == null) {
+            recordIncompatible(
+                    builder,
+                    policy,
+                    "ALTER_FIELD_NOT_FOUND",
+                    fieldName,
+                    "Target column does not exist in live Paimon schema");
+            return builder.build();
+        }
+
+        // (1)-(4) Unsupported metadata & primary-key changes: always warn and skip regardless of policy.
+        if (event.getPrimaryChange() != null) {
+            builder.addWarning(
+                    "ALTER_PRIMARY_KEY_UNSUPPORTED",
+                    fieldName,
+                    "Paimon 1.3.2 does not support altering primary key definitions; ignoring primaryChange");
+        }
+        if (event.getCheckChange() != null) {
+            builder.addWarning(
+                    "ALTER_CHECK_CONSTRAINT_IGNORED",
+                    fieldName,
+                    "Paimon 1.3.2 has no column CHECK constraint; ignoring checkChange");
+        }
+        if (event.getConstraintChange() != null) {
+            builder.addWarning(
+                    "ALTER_CONSTRAINT_IGNORED",
+                    fieldName,
+                    "Paimon 1.3.2 has no generic column constraint DDL; ignoring constraintChange");
+        }
+        if (event.getDefaultChange() != null) {
+            builder.addWarning(
+                    "ALTER_DEFAULT_VALUE_IGNORED",
+                    fieldName,
+                    "Ignoring defaultChange (Paimon 1.3.2 does not backfill historical reads and DefaultValueRow conflicts with Deduplicate explicit-null checks)");
+        }
+
+        // (5) dataTypeChange: ignore dataTypeChange.before (engine only rewrites after to Paimon type;
+        // HazelcastTargetPdkDataNode.java:948-952). Compare strictly against live Paimon column type.
+        ValueChange<String> dataTypeChange = event.getDataTypeChange();
+        if (dataTypeChange != null && !isBlank(dataTypeChange.getAfter())) {
+            boolean disableExplicit =
+                    CoreOptions.fromMap(liveSchema.options()).disableExplicitTypeCasting();
+            DataType targetType = null;
+            try {
+                targetType =
+                        PaimonDataTypeConverter.toPaimonDataType(
+                                new TapField(fieldName, dataTypeChange.getAfter()));
+            } catch (PaimonFatalWriteException invalidType) {
+                recordIncompatible(
+                        builder,
+                        policy,
+                        "INVALID_DATA_TYPE",
+                        fieldName,
+                        invalidType.getMessage());
+            }
+            if (targetType != null) {
+                PaimonTypeEvolutionCompatibility.Result compat =
+                        PaimonTypeEvolutionCompatibility.analyze(
+                                currentField.type(), targetType, disableExplicit);
+                switch (compat.decision()) {
+                    case IDENTICAL:
+                        break;
+                    case SUPERSET_NOOP:
+                        builder.addWarning("ALTER_TYPE_SUPERSET_NOOP", fieldName, compat.reason());
+                        break;
+                    case COMPATIBLE_WIDEN:
+                        Optional<PaimonTableKeyRoles.Restriction> restriction =
+                                keyRoles.typeUpdateRestriction(fieldName, targetType);
+                        if (restriction.isPresent()) {
+                            recordIncompatible(
+                                    builder,
+                                    policy,
+                                    restriction.get().reasonCode(),
+                                    fieldName,
+                                    restriction.get().message());
+                        } else {
+                            // Keep current nullability decoupled via keepNullability=true
+                            // (Paimon 1.3.2 SchemaManager.java:429-437).
+                            builder.addChange(
+                                    SchemaChange.updateColumnType(
+                                            fieldName,
+                                            targetType.copy(currentField.type().isNullable()),
+                                            true));
+                        }
+                        break;
+                    case INCOMPATIBLE:
+                    default:
+                        recordIncompatible(
+                                builder,
+                                policy,
+                                "INCOMPATIBLE_TYPE_CHANGE",
+                                fieldName,
+                                compat.reason());
+                        break;
+                }
+            }
+        }
+
+        // (6) nullableChange: tightening NULL->NOT NULL and relaxing PK nullability always warn & skip.
+        ValueChange<Boolean> nullableChange = event.getNullableChange();
+        if (nullableChange != null && nullableChange.getAfter() != null) {
+            boolean currentNullable = currentField.type().isNullable();
+            boolean targetNullable = nullableChange.getAfter();
+            if (currentNullable != targetNullable) {
+                if (!targetNullable) {
+                    builder.addWarning(
+                            "ALTER_NULL_TO_NOT_NULL_SKIPPED",
+                            fieldName,
+                            "Paimon 1.3.2 disables NULL -> NOT NULL by default (CoreOptions.DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL); skipping");
+                } else if (keyRoles.isPrimaryKeyOrHashKey(fieldName)) {
+                    builder.addWarning(
+                            "ALTER_PRIMARY_KEY_NULLABILITY_SKIPPED",
+                            fieldName,
+                            "Paimon 1.3.2 forbids changing primary key column nullability (SchemaManager.java:462-465); skipping");
+                } else {
+                    builder.addChange(SchemaChange.updateColumnNullability(fieldName, true));
+                }
+            }
+        }
+
+        // (7) commentChange: natively supported on any existing column (SchemaManager.java:491-503).
+        ValueChange<String> commentChange = event.getCommentChange();
+        if (commentChange != null
+                && !Objects.equals(currentField.description(), commentChange.getAfter())) {
+            builder.addChange(SchemaChange.updateColumnComment(fieldName, commentChange.getAfter()));
+        }
+
         return builder.build();
     }
 
