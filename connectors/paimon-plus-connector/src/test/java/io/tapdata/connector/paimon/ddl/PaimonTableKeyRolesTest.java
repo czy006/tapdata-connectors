@@ -209,4 +209,26 @@ class PaimonTableKeyRolesTest {
         assertFalse(PaimonSchemaEvolutionPlan.empty().requiresCatalogAlter());
         assertEquals(Collections.emptyList(), PaimonSchemaEvolutionPlan.empty().changes());
     }
+
+    @Test
+    void mustSurviveTapFieldWithPrimaryKeyTrueAndNullPrimaryKeyPos() {
+        Schema.Builder builder = Schema.newBuilder().column("_hash_key", DataTypes.VARCHAR(32).notNull());
+        TapTable tapTable = new TapTable("null_pk_pos");
+        for (int i = 1; i <= 6; i++) {
+            String pk = "k" + i;
+            builder.column(pk, DataTypes.INT());
+            TapField field = new TapField(pk, "INT");
+            field.setPrimaryKey(true);
+            tapTable.add(field);
+        }
+        builder.primaryKey("_hash_key");
+        builder.option("tapdata.hash-key.encoding-version", "2");
+
+        TableSchema tableSchema = TableSchema.create(0L, builder.build());
+        PaimonTableKeyRoles roles = PaimonTableKeyRoles.from(tableSchema, tapTable, true);
+
+        assertTrue(roles.isSyntheticHashKeyTable());
+        assertTrue(roles.isHashKeySourcePrimaryKey("k1"));
+        assertTrue(roles.isHashKeySourcePrimaryKey("k6"));
+    }
 }

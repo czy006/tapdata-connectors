@@ -1,5 +1,6 @@
 package io.tapdata.connector.paimon.ddl;
 
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.schema.TableSchema;
@@ -14,6 +15,7 @@ import org.apache.paimon.types.TimestampType;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -86,15 +88,18 @@ public final class PaimonTableKeyRoles {
             }
         }
 
-        Collection<String> sourcePks = tapTable == null ? null : tapTable.primaryKeys(true);
-        boolean syntheticHashKeyTable =
+        boolean schemaIndicatesSyntheticKey =
                 primaryKeys.contains(HASH_KEY_COLUMN)
-                        || tableSchema.options().containsKey(HASH_KEY_VERSION_OPTION)
-                        || (hashKeyEnabled
-                                && sourcePks != null
-                                && sourcePks.size() > HASH_KEY_PRIMARY_KEY_THRESHOLD);
+                        || tableSchema.options().containsKey(HASH_KEY_VERSION_OPTION);
+        Collection<String> sourcePks =
+                (schemaIndicatesSyntheticKey || hashKeyEnabled)
+                        ? extractSourcePrimaryKeys(tapTable)
+                        : Collections.emptyList();
+        boolean syntheticHashKeyTable =
+                schemaIndicatesSyntheticKey
+                        || (hashKeyEnabled && sourcePks.size() > HASH_KEY_PRIMARY_KEY_THRESHOLD);
         Set<String> hashKeySourcePrimaryKeys = new LinkedHashSet<>();
-        if (syntheticHashKeyTable && sourcePks != null) {
+        if (syntheticHashKeyTable) {
             hashKeySourcePrimaryKeys.addAll(sourcePks);
         }
 
@@ -245,6 +250,35 @@ public final class PaimonTableKeyRoles {
                 || dataType instanceof BigIntType
                 || dataType instanceof TimestampType
                 || dataType instanceof LocalZonedTimestampType;
+    }
+
+    private static Collection<String> extractSourcePrimaryKeys(TapTable tapTable) {
+        if (tapTable == null) {
+            return Collections.emptyList();
+        }
+        try {
+            Collection<String> keys = tapTable.primaryKeys(true);
+            if (keys != null) {
+                return keys;
+            }
+        } catch (NullPointerException ignored) {
+            // TapTable#primaryKeys inserts into a TreeMap keyed by primaryKeyPos
+            // (tapdata-api TapTable.java:226-232) and throws NPE when a field sets
+            // primaryKey=true without primaryKeyPos. Fall back to a null-safe scan.
+        }
+        if (tapTable.getNameFieldMap() == null) {
+            return Collections.emptyList();
+        }
+        Set<String> fallback = new LinkedHashSet<>();
+        for (Map.Entry<String, TapField> entry : tapTable.getNameFieldMap().entrySet()) {
+            TapField field = entry.getValue();
+            if (field != null
+                    && (Boolean.TRUE.equals(field.getPrimaryKey())
+                            || (field.getPrimaryKeyPos() != null && field.getPrimaryKeyPos() > 0))) {
+                fallback.add(field.getName() != null ? field.getName() : entry.getKey());
+            }
+        }
+        return fallback;
     }
 
     public static final class Restriction {
