@@ -725,6 +725,38 @@
               }
             }
           ]
+        },
+        "incompatibleDdlPolicy": {
+          "type": "string",
+          "title": "${incompatibleDdlPolicy}",
+          "x-decorator": "FormItem",
+          "x-decorator-props": {
+            "tooltip": "${incompatibleDdlPolicy_description}"
+          },
+          "x-component": "Select",
+          "enum": [
+            {
+              "label": "${incompatibleDdlPolicy_fail}",
+              "value": "FAIL"
+            },
+            {
+              "label": "${incompatibleDdlPolicy_skip}",
+              "value": "SKIP"
+            }
+          ],
+          "default": "FAIL",
+          "x-index": 160,
+          "x-perTable": true,
+          "x-reactions": [
+            {
+              "dependencies": ["$inputs"],
+              "fulfill": {
+                "state": {
+                  "display": "{{$deps[0].length > 0 ? \"visible\":\"hidden\"}}"
+                }
+              }
+            }
+          ]
         }
       }
     }
@@ -795,7 +827,11 @@
       "enablePrimaryKeyUpdate": "Enable Primary Key Update Detection",
       "enablePrimaryKeyUpdate_description": "When enabled, automatically detects primary key changes and converts update operations to delete+insert. Requires source database to provide before-update data. If unavailable, enabling this feature will cause errors. It is recommended to keep this feature disabled by default and only enable it when primary key values are expected to change. Enabling this feature will reduce update performance.",
       "enableDeduplicateUpdateAfterCompletenessCheck": "Validate completeness for Deduplicate tables",
-      "enableDeduplicateUpdateAfterCompletenessCheck_description": "Enabled by default. Disable only when sparse UPDATE_AFTER records should continue through the normal Paimon write path; omitted columns may be written as null or schema defaults. Other validation rules remain enabled."
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "Enabled by default. Disable only when sparse UPDATE_AFTER records should continue through the normal Paimon write path; omitted columns may be written as null or schema defaults. Other validation rules remain enabled.",
+      "incompatibleDdlPolicy": "Incompatible DDL Policy",
+      "incompatibleDdlPolicy_description": "Controls behavior when a target DDL event is physically or routing-incompatible with Paimon 1.3.2 (e.g., lossy type narrowing, renaming or altering primary/partition/bucket/_hash_key columns). Primary key changes and metadata-only limits always log a warning and skip.",
+      "incompatibleDdlPolicy_fail": "Fail task (Recommended)",
+      "incompatibleDdlPolicy_skip": "Warn and skip"
     },
     "zh_CN": {
       "stopTimeoutSeconds": "STOP 总超时（秒）",
@@ -861,7 +897,11 @@
       "enablePrimaryKeyUpdate": "是否更新主键",
       "enablePrimaryKeyUpdate_description": "开启后，会自动检查主键变更，将更新操作改为删除+写入，要求源库可以提供更新前数据，如果无法提供，开启此功能会报错退出。建议默认关闭该功能，如果确认主键值会变更再开启，开启后，更新性能会下降。",
       "enableDeduplicateUpdateAfterCompletenessCheck": "校验 Deduplicate 表的字段完整性",
-      "enableDeduplicateUpdateAfterCompletenessCheck_description": "默认开启。仅当希望稀疏 UPDATE_AFTER 继续走 Paimon 正常写入流程时再关闭；缺失列可能写为 null 或 schema 默认值。其它校验仍然开启。"
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "默认开启。仅当希望稀疏 UPDATE_AFTER 继续走 Paimon 正常写入流程时再关闭；缺失列可能写为 null 或 schema 默认值。其它校验仍然开启。",
+      "incompatibleDdlPolicy": "不兼容 DDL 处理策略",
+      "incompatibleDdlPolicy_description": "当目标表 DDL 变更与 Paimon 1.3.2 物理或路由规则不兼容时（如不兼容/缩窄类型变更、重命名或修改主键/分区键/分桶键/_hash_key 源主键列等）的处理方式。主键变更与元数据类限制始终仅记录警告并跳过。",
+      "incompatibleDdlPolicy_fail": "报错阻断任务（推荐）",
+      "incompatibleDdlPolicy_skip": "记录警告并跳过"
     },
     "zh_TW": {
       "stopTimeoutSeconds": "STOP 總超時（秒）",
@@ -927,7 +967,11 @@
       "enablePrimaryKeyUpdate": "是否更新主鍵",
       "enablePrimaryKeyUpdate_description": "開啟後，會自動檢查主鍵變更，將更新操作改為刪除+寫入，要求源庫可以提供更新前數據，如果無法提供，開啟此功能會報錯退出。建議默認關閉該功能，如果確認主鍵值會變更再開啟，開啟後，更新性能會下降。",
       "enableDeduplicateUpdateAfterCompletenessCheck": "校驗 Deduplicate 表的字段完整性",
-      "enableDeduplicateUpdateAfterCompletenessCheck_description": "預設開啟。僅在希望稀疏 UPDATE_AFTER 繼續走 Paimon 正常寫入流程時才關閉；缺失欄位可能寫為 null 或 schema 預設值。其它校驗仍然開啟。"
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "預設開啟。僅在希望稀疏 UPDATE_AFTER 繼續走 Paimon 正常寫入流程時才關閉；缺失欄位可能寫為 null 或 schema 預設值。其它校驗仍然開啟。",
+      "incompatibleDdlPolicy": "不相容 DDL 處理策略",
+      "incompatibleDdlPolicy_description": "當目標表 DDL 變更與 Paimon 1.3.2 物理或路由規則不相容時（如不相容/縮窄類型變更、重命名或修改主鍵/分區鍵/分桶鍵/_hash_key 來源主鍵欄等）的處理方式。主鍵變更與中繼資料類限制始終僅記錄警告並跳過。",
+      "incompatibleDdlPolicy_fail": "報錯阻斷任務（推薦）",
+      "incompatibleDdlPolicy_skip": "記錄警告並跳過"
     }
   },
   "dataTypes": {

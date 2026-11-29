@@ -187,6 +187,9 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     // Disabling this per-table escape hatch may let omitted columns be written as null/default.
     private Boolean enableDeduplicateUpdateAfterCompletenessCheck = true;
 
+    // Target-node policy when an incoming DDL event is physically/routing-incompatible with Paimon 1.3.2.
+    private String incompatibleDdlPolicy = PaimonIncompatibleDdlPolicy.FAIL.name();
+
     public String getWarehouse() {
         return warehouse;
     }
@@ -559,6 +562,34 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
         this.enableDeduplicateUpdateAfterCompletenessCheck = value;
     }
 
+    public String getIncompatibleDdlPolicy() {
+        return incompatibleDdlPolicy == null || incompatibleDdlPolicy.trim().isEmpty()
+                ? PaimonIncompatibleDdlPolicy.FAIL.name()
+                : incompatibleDdlPolicy;
+    }
+
+    public String getIncompatibleDdlPolicy(String key) {
+        Object value =
+                getTableConfigValue(
+                        key,
+                        PaimonIncompatibleDdlPolicy.CONFIG_KEY,
+                        getIncompatibleDdlPolicy());
+        return PaimonIncompatibleDdlPolicy.parseObject(value).name();
+    }
+
+    public PaimonIncompatibleDdlPolicy resolveIncompatibleDdlPolicy(String tableName) {
+        Object value =
+                getTableConfigValue(
+                        tableName,
+                        PaimonIncompatibleDdlPolicy.CONFIG_KEY,
+                        getIncompatibleDdlPolicy());
+        return PaimonIncompatibleDdlPolicy.parseObject(value);
+    }
+
+    public void setIncompatibleDdlPolicy(String incompatibleDdlPolicy) {
+        this.incompatibleDdlPolicy = incompatibleDdlPolicy;
+    }
+
     /**
      * Override load method to return PaimonConfig type
      *
@@ -582,7 +613,27 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
         PaimonConfig loaded = (PaimonConfig) super.load(normalized);
         loaded.validateExpireMode();
         loaded.validateStopBudgets();
+        loaded.validateIncompatibleDdlPolicy();
         return loaded;
+    }
+
+    private void validateIncompatibleDdlPolicy() {
+        PaimonIncompatibleDdlPolicy.parse(incompatibleDdlPolicy);
+        if (getTableConfig() != null) {
+            for (String table : getTableConfig().keySet()) {
+                Object raw = getTableConfig().get(table) == null
+                        ? null
+                        : getTableConfig().get(table).get(PaimonIncompatibleDdlPolicy.CONFIG_KEY);
+                if (raw != null) {
+                    try {
+                        PaimonIncompatibleDdlPolicy.parseObject(raw);
+                    } catch (IllegalArgumentException invalid) {
+                        throw new IllegalArgumentException(
+                                "Table " + table + ": " + invalid.getMessage(), invalid);
+                    }
+                }
+            }
+        }
     }
 
     /** Validate effective configuration before catalog creation or stale-directory cleanup. */
@@ -733,6 +784,7 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
         validateExpireMode();
         validateStopBudgets();
         validateTmpDirs();
+        validateIncompatibleDdlPolicy();
         if (warehouse == null || warehouse.trim().isEmpty()) {
             throw new IllegalArgumentException("Warehouse path is required");
         }
