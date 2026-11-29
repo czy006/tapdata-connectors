@@ -113,7 +113,7 @@ values must be stored as JSON in STRING columns.
 
 1. **Read Operations**: CDC and streaming reads are not supported. Read-only ad-hoc queries are available through `executeQuery` (see below).
 2. **Indexes**: Paimon doesn't support traditional indexes. Only primary keys are supported.
-3. **Schema Changes**: Dynamic schema changes during runtime are not supported.
+3. **Schema Changes**: Target Schema Evolution supports `TapNewFieldEvent`, `TapAlterFieldNameEvent`, and `TapAlterFieldAttributesEvent` (see *Target Schema Evolution (DDL Sync)* below). `DROP COLUMN` and online primary-key changes are not supported.
 
 ## Best Practices
 

@@ -112,7 +112,7 @@ ARRAY/MAP/ROW/MULTISET/VARIANT 目標欄位會被拒絕。複雜 CDC 值必須�
 
 1. **讀取操作**: 不支援 CDC 與串流讀取；唯讀臨時查詢請使用 `executeQuery`（見下文）。
 2. **索引**: Paimon 不支持傳統索引。僅支持主鍵。
-3. **模型變更**: 不支持運行時動態模型變更。
+3. **模型變更**: 目標端支援新增欄位、欄位重命名與無損欄位屬性演進（見下文「目標端 Schema Evolution」）；不支援刪欄（`TapDropFieldEvent`）與線上修改主鍵。
 
 ## 最佳實踐
 

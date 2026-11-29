@@ -133,7 +133,7 @@ ARRAY/MAP/ROW/MULTISET/VARIANT 目标列会被拒绝。复杂 CDC 值必须以 J
 
 1. **读取操作**: 不支持 CDC 和流式读取；只读临时查询请使用 `executeQuery`（见下文）。
 2. **索引**: Paimon 不支持传统索引。仅支持主键。
-3. **模型变更**: 不支持运行时动态模型变更。
+3. **模型变更**: 目标端支持新增列、列重命名与无损列属性演进（见下文「目标端 Schema Evolution」）；不支持删列（`TapDropFieldEvent`）与在线修改主键。
 
 ## 最佳实践
 

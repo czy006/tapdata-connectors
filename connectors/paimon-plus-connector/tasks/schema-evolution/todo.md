@@ -2,7 +2,7 @@
 
 > **Source Spec**：[SPEC-paimon-schema-evolution.md](../../src/doc/specs/SPEC-paimon-schema-evolution.md)\
 > **Implementation Plan**：[plan.md](plan.md)\
-> **状态**：T01–T10 已全部实施并通过模块全量常规回归与打包（1,398 项，0 失败、0 错误、0 跳过），待 `/code-review-and-quality` 终审\
+> **状态**：T01–T10 及 `/code-review-and-quality` 审查修复全部完成并通过模块全量常规回归与打包（1,405 项，0 失败、0 错误、0 跳过）\
 > **路径缩写**：
 > - `main/` = `connectors/paimon-plus-connector/src/main/java/io/tapdata/connector/paimon/`
 > - `res/` = `connectors/paimon-plus-connector/src/main/resources/`
@@ -51,7 +51,7 @@
 
 ### Task 2 (T02): 新增 DDL 异常模型、执行计划与受保护列角色解析
 
-**Description：** 在新包 `io.tapdata.connector.paimon.ddl` 中落地 3 个基础不可变类型：`PaimonSchemaEvolutionException`（继承 `PaimonFatalWriteException`，带结构化 `reasonCode`/`tableKey`/`fieldName`，绝不记录行值）、`PaimonSchemaEvolutionPlan`（承载 `changes`、`warnings`、`violations` 与 `requiresCatalogAlter()`），以及 `PaimonTableKeyRoles`（从 Paimon 实时 `TableSchema` 与源 `TapTable`/配置提取 6 类受保护列集合与系统保留名判定）。
+**Description：** 在新包 `io.tapdata.connector.paimon.ddl` 中落地 3 个基础不可变类型：`PaimonSchemaEvolutionException`（继承 `IllegalStateException`，因既有 `PaimonFatalWriteException` 为 `final`，带结构化 `reasonCode`/`tableKey`/`fieldName`，绝不记录行值）、`PaimonSchemaEvolutionPlan`（承载 `changes`、`warnings`、`violations` 与 `requiresCatalogAlter()`），以及 `PaimonTableKeyRoles`（从 Paimon 实时 `TableSchema` 与源 `TapTable`/配置提取受保护列集合与系统保留名判定）。
 
 **Reference Code & Evidence（参考代码与证据）：**
 - `paimon@1.3.2:paimon-api/src/main/java/org/apache/paimon/schema/TableSchema.java` (`L165-236`)：`primaryKeys()`、`partitionKeys()`、`bucketKeys()`（含显式 `bucket-key` 与无主键/有主键推导逻辑）。
@@ -367,4 +367,5 @@
 | T07 | `f516890c` | `PaimonConnectorSchemaEvolutionCapabilitiesTest`(2) + 既有 DDL 回归（`PaimonServiceTableDdlCacheInvalidationTest`(8)、`PaimonServiceDdlCompactionFailureTest`(1)、`PaimonServiceSyncStopIntegrationTest`(2)）通过；变异（注释 `supportAlterFieldAttributesFunction`）检出并还原 |
 | T08 | `1aa1316d` | `PaimonSchemaEvolutionIntegrationTest`(5) + `PaimonTableKeyRolesTest`(6) = 11 通过（真实本地 Paimon 1.3.2 端到端，并修复 `TapTable#primaryKeys` 空 `primaryKeyPos` NPE） |
 | T09 | `1eea03e2` | `PaimonSchemaEvolutionBucketAndHashKeyIntegrationTest`(4) 通过（覆盖全部 5 种分桶模式、无主键固定桶 `bucket-key`、`_hash_key` 6 列主键、`rowkind.field` 与 `record-level.time-field`） |
-| T10 / Checkpoint C & D | 见最新提交 | 三语文档更新；模块全量常规 `clean package` **1,398 项通过，0 失败、0 错误、0 跳过**（耗时 2m06s） |
+| T10 / Checkpoint C & D | `cdd089d3` | 三语文档更新；模块全量常规 `clean package` **1,398 项通过，0 失败、0 错误、0 跳过**（耗时 2m06s） |
+| Code Review 修复 | `2b52d9c9` | 修复独立五维度审查全部 1 Critical + 4 Required + 高价值 Consider 项；`_hash_key` 重命名后 `TapTable` 变异检出并还原；终验全量 `clean package` **1,405 项通过，0 失败、0 错误、0 跳过**（耗时 2m07s） |

@@ -1,7 +1,7 @@
 # Spec: Paimon Plus 目标端 Schema Evolution（DDL 变更映射）— V1
 
 > **Spec ID**：`paimon-schema-evolution`\
-> **版本**：V1.0（2026-11-29）；**状态**：Implemented（已在分支 `feat/paimon-schema-evolution` 完成 T01–T10 并通过模块全量常规回归 1,398/1,398，进入代码质量复核阶段）\
+> **版本**：V1.0（2026-11-29）；**状态**：Implemented & Review-Remediated（已在分支 `feat/paimon-schema-evolution` 完成 T01–T10 及五维度代码审查全部 Critical/Required 修复，全量常规回归 1,405/1,405 通过）\
 > **工作分支**：`feat/paimon-schema-evolution`（基于 `develop@44d562a5`）\
 > **目标模块**：`tapdata-connectors / connectors/paimon-plus-connector`（严格限定在连接器模块内，不改引擎/PDK）\
 > **实施计划**：[plan.md](../../../tasks/schema-evolution/plan.md)；**任务清单**：[todo.md](../../../tasks/schema-evolution/todo.md)
@@ -260,7 +260,7 @@ flowchart TD
 #### 重放兼容辅助判断 `isExistingCompatibleWithReplay(DataType existingType, DataType replayedType, boolean disableExplicit)`
 
 用于崩溃重放场景（如表曾依次执行 `ADD c INT` → `ALTER c BIGINT` 后在位点落盘前重启，先重放 `ADD c INT`）：
-- 若 `analyze(replayedType, existingType, disableExplicit)` 返回 `IDENTICAL`、`SUPERSET_NOOP` 或 `COMPATIBLE_WIDEN`（即当前表列类型与重放目标等价，或是重放目标的无损扩宽结果），判定为**兼容重放 → 幂等跳过**；
+- 若 `analyze(replayedType, existingType, disableExplicit)` 返回 `IDENTICAL` 或 `COMPATIBLE_WIDEN`（即当前表列类型与重放目标等价，或是重放目标的无损扩宽结果；注意不可放行 `SUPERSET_NOOP`，因 `analyze(replayed, existing) == SUPERSET_NOOP` 意味着现有列反而比请求类型更窄），判定为**兼容重放 → 幂等跳过**；
 - 否则判定为**类型冲突 → `INCOMPATIBLE`（按策略 `FAIL` / `SKIP`）**。
 
 ---
@@ -529,5 +529,8 @@ public final class PaimonSchemaEvolutionException extends IllegalStateException 
 
 1. **日志告警前缀**：已采用 `[paimon-ddl]` 统一结构化日志前缀（`event=... table=... field=... policy=... action=WARN/ALTER reasonCode=... detail=...`），严禁打印行值。
 2. **表不存在（`TableNotExistException`）行为**：已按 §5.3.1 默认走 `incompatibleDdlPolicy`（`FAIL` 抛 `TABLE_NOT_EXISTS` 并记录 sticky failure，`SKIP` 记警告跳过）。
-3. **实施阶段补充发现（已修复并加回归）**：`tapdata-api` `TapTable#primaryKeys(boolean)`（`L226-232`）使用 `TreeMap` 按 `primaryKeyPos` 排序，当 `TapField` 设 `primaryKey=true` 但 `primaryKeyPos=null` 时抛 NPE；`PaimonTableKeyRoles#extractSourcePrimaryKeys` 已增加空安全回退扫描并配套单元回归。
-4. **验证基线（2026-11-29）**：模块 `clean package`（`-Dtest='*Test,!PaimonSpark35*Test,!PaimonRustFsIntegrationTest'`）**1,398 项全绿，0 失败、0 错误、0 跳过**（含新增 9 个 DDL 测试类 42 项测试）。
+3. **实施与代码审查补充发现（均已修复并加回归）**：
+   - `tapdata-api` `TapTable#primaryKeys(boolean)`（`L226-232`）使用 `TreeMap` 按 `primaryKeyPos` 排序，当 `TapField` 设 `primaryKey=true` 但 `primaryKeyPos=null` 时抛 NPE；`PaimonTableKeyRoles#extractSourcePrimaryKeys` 已增加空安全回退扫描。
+   - **Critical（审查捕获）**：TapData 引擎在调用 `alterFieldName` 前已把 `TapTable` 更新为重命名后的列名（`HazelcastTargetPdkBaseNode:1124` / `DDLSchemaHandler:89-100`）；已升级 `PaimonTableKeyRoles#renameRestriction(before, after)` 同时校验 `before`/`after`、合并宿主缓存 `primaryKeyMap` 并在未知源主键时 fail-closed，补充真实引擎顺序重命名回归测试。
+   - **Required（审查捕获）**：已补齐 `sequence.field` 转字符类型保护、`file-index.<type>.columns` 重命名保护、`TapNewFieldEvent` 空/空白 `dataType` 拦截、`PaimonConfig#resolveIncompatibleDdlPolicy` 空表名/空白表级覆盖回退与 `nodeConfig` 为空时的 `tableNodeConfig` 绑定，以及三语文档 Limitations 段落同步。
+4. **终验基线（2026-11-29）**：模块 `clean package`（`-Dtest='*Test,!PaimonSpark35*Test,!PaimonRustFsIntegrationTest'`）**1,405 项全绿，0 失败、0 错误、0 跳过**（含新增 9 个 DDL/配置测试类 49 项测试）。
