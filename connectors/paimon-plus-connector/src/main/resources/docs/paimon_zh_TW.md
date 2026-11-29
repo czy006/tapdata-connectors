@@ -224,3 +224,17 @@ ORDER BY CAST(CreationTime AS DATE)
 回收 WARN/ERROR 同時轉發到有界异步任務日誌；日誌後端阻塞或佇列饱和仍可能丢失事件，
 关闭摘要中的 `droppedLogs` 可辅助观察。容量或挂載问题需使用引擎账号，在相同挂載命名空間下
 结合 `df -hT`、`df -i`、`findmnt -T <directory>`、`namei -l <directory>` 檢查。
+
+## 目標端 Schema Evolution（DDL 變更同步）
+
+作為 TapData 目標端時，Paimon Plus 支援將 3 類欄位級 DDL 事件映射為 Apache Paimon 1.3.2 的 `Catalog#alterTable` 變更：
+
+- **新增欄位（`TapNewFieldEvent`）**：支援單次多欄新增；依 Paimon 1.3.2 限制自動將 `NOT NULL` 放寬為可空，保留欄位註解，並對預設值與主鍵標記輸出 `[paimon-ddl]` 警告後忽略。
+- **欄位重新命名（`TapAlterFieldNameEvent`）**：重新命名一般欄位並保留 Paimon 底層 `fieldId`，歷史檔案資料自動映射至新欄位名稱。
+- **修改欄位屬性（`TapAlterFieldAttributesEvent`）**：支援無損類型擴寬（如 `INT -> BIGINT`、`FLOAT -> DOUBLE`、`DECIMAL` 整數位與小數位同時不縮窄、`VARCHAR`/`VARBINARY` 擴長、`TIMESTAMP` 精度提升，以及表未停用顯式轉型時的純量 → `STRING`）、非主鍵欄 `NOT NULL -> NULL` 放寬及欄位註解更新。當現有 Paimon 變長欄已可無損容納目標類型（如 `STRING -> VARCHAR(20)`、`VARCHAR(50) -> VARCHAR(20)`）時直接跳過，避免讀取時截斷歷史資料。
+
+**不支援與受保護項目說明：**
+- **刪除欄位（`TapDropFieldEvent`）**：預設不註冊刪欄能力，以保護湖表歷史資料與下游查詢相容性。
+- **線上主鍵變更**：Paimon 1.3.2 不支援線上修改主鍵，無論策略開關為何值，均僅輸出 `[paimon-ddl]` 警告日誌並跳過，不阻斷任務。收緊 `NULL -> NOT NULL`、預設值與 CHECK／一般約束變更同樣僅記警告跳過。
+- **不相容 DDL 處理策略（`incompatibleDdlPolicy`）**：位於目標節點設定（支援單表覆蓋），預設 `FAIL`（報錯阻斷任務），可選 `SKIP`（記警告並跳過），控管實體或路由不相容變更（有損／跨族類型變更、重命名或修改主鍵／分區鍵／分桶鍵／`_hash_key` 來源主鍵／`rowkind.field`／`record-level.time-field`、系統保留欄名衝突、重放類型衝突等）。選擇 `SKIP` 時維持既有 Paimon 表結構繼續同步；若後續 DML 無法寫入舊結構，寫入校驗仍會攔截避免靜默寫壞資料。
+- **重放冪等性**：在非同步位點回呼（`flush_offset_callback`）機制下，任務異常重啟可能重放已生效的 DDL；已存在且類型相容的 `ADD`，以及舊欄缺失、新欄已存在且類型相容的 `RENAME` 會記錄警告並冪等跳過。

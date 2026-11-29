@@ -1,7 +1,7 @@
 # Spec: Paimon Plus 目标端 Schema Evolution（DDL 变更映射）— V1
 
 > **Spec ID**：`paimon-schema-evolution`\
-> **版本**：V1.0（2026-11-29）；**状态**：Draft（待评审批准，未开始代码实现）\
+> **版本**：V1.0（2026-11-29）；**状态**：Implemented（已在分支 `feat/paimon-schema-evolution` 完成 T01–T10 并通过模块全量常规回归 1,398/1,398，进入代码质量复核阶段）\
 > **工作分支**：`feat/paimon-schema-evolution`（基于 `develop@44d562a5`）\
 > **目标模块**：`tapdata-connectors / connectors/paimon-plus-connector`（严格限定在连接器模块内，不改引擎/PDK）\
 > **实施计划**：[plan.md](../../../tasks/schema-evolution/plan.md)；**任务清单**：[todo.md](../../../tasks/schema-evolution/todo.md)
@@ -161,7 +161,7 @@ flowchart TD
 | --- | --- | --- |
 | `src/main/java/io/tapdata/connector/paimon/config/PaimonIncompatibleDdlPolicy.java` | **新增** | 策略枚举 `FAIL` / `SKIP` 及严格解析与校验工具方法（大小写不敏感、拒绝非法字符串）。 |
 | `src/main/java/io/tapdata/connector/paimon/config/PaimonConfig.java` | **微调** | 增加 `incompatibleDdlPolicy` 字段（默认 `"FAIL"`）、`getIncompatibleDdlPolicy(String tableName)`（支持 `x-perTable`）及 `validateIncompatibleDdlPolicy()`。 |
-| `src/main/java/io/tapdata/connector/paimon/ddl/PaimonSchemaEvolutionException.java` | **新增** | 继承 `PaimonFatalWriteException`，携带结构化 `reasonCode`、`tableKey`、`fieldName`、`policy` 与原因说明（绝不包含行数据）。 |
+| `src/main/java/io/tapdata/connector/paimon/ddl/PaimonSchemaEvolutionException.java` | **新增** | 继承 `IllegalStateException`（因既有 `PaimonFatalWriteException` 为 `final`），携带结构化 `reasonCode`、`tableKey`、`fieldName` 与原因说明（绝不包含行数据）。 |
 | `src/main/java/io/tapdata/connector/paimon/ddl/PaimonTableKeyRoles.java` | **新增** | 从 Paimon 实时 `TableSchema` + 源 `TapTable`/配置提取受保护列集合：物理主键、分区键、分桶键、`_hash_key` 及源主键依赖、`rowkind.field`、`sequence.field`、`record-level.time-field`、系统保留名判断。 |
 | `src/main/java/io/tapdata/connector/paimon/ddl/PaimonTypeEvolutionCompatibility.java` | **新增** | 纯函数类型兼容性分析器，输出 `IDENTICAL` / `SUPERSET_NOOP` / `COMPATIBLE_WIDEN` / `INCOMPATIBLE`，叠加 Paimon 1.3.2 `DataTypeCasts` + `CastExecutors` 与无损边界规则。 |
 | `src/main/java/io/tapdata/connector/paimon/ddl/PaimonSchemaEvolutionPlan.java` | **新增** | 不可变执行计划：`List<SchemaChange>`、`List<DdlWarning>`、`List<DdlViolation>`、`requiresCatalogAlter()`。 |
@@ -424,8 +424,8 @@ sequenceDiagram
 遵循现有 `connectors/paimon-plus-connector` 风格（Java 8 语法、显式 `Objects.requireNonNull`、不可变值对象、结构化错误码与源码证据注释、**日志绝不输出行值/敏感凭据**）：
 
 ```java
-// 示例：ddl 包内纯函数规划器的典型风格（Java 8 兼容，无行数据泄露）
-public final class PaimonSchemaEvolutionException extends PaimonFatalWriteException {
+// 示例：ddl 包内异常模型的典型风格（Java 8 兼容，无行数据泄露）
+public final class PaimonSchemaEvolutionException extends IllegalStateException {
 
     private static final long serialVersionUID = 1L;
     private final String reasonCode;
@@ -433,13 +433,8 @@ public final class PaimonSchemaEvolutionException extends PaimonFatalWriteExcept
     private final String fieldName;
 
     public PaimonSchemaEvolutionException(
-            String reasonCode, String tableKey, String fieldName, String detail) {
-        super(reasonCode + " table=" + tableKey
-                + (fieldName == null ? "" : ", field=" + fieldName)
-                + ", reason=" + detail);
-        this.reasonCode = Objects.requireNonNull(reasonCode, "reasonCode");
-        this.tableKey = Objects.requireNonNull(tableKey, "tableKey");
-        this.fieldName = fieldName;
+            String reasonCode, String tableKey, String fieldName, String reason) {
+        this(reasonCode, tableKey, fieldName, reason, null);
     }
 }
 ```
@@ -528,9 +523,11 @@ public final class PaimonSchemaEvolutionException extends PaimonFatalWriteExcept
 
 ---
 
-## 11. Open Questions
+## 11. Open Questions & Implementation Notes
 
-目前在需求访谈阶段已全部收敛（无阻断级未决问题）。实施评审阶段仅需最终确认以下两项细节偏好：
+需求访谈与实施前确认已全部收敛：
 
-1. **日志告警前缀与可观测性约定**：是否沿用 `[paimon-ddl]` 统一结构化前缀（如 `[paimon-ddl] event=..., table=..., field=..., action=SKIP/WARN, reason=...`），便于线上日志检索与监控告警？
-2. **多表 `TapNewFieldEvent` / `TapAlterFieldAttributesEvent` 遇表不存在（`TableNotExistException`）时的默认行为**：本 Spec §5.3.1 默认按 `incompatibleDdlPolicy` 处理（`FAIL` 报错、`SKIP` 警告跳过）；若存在“目标表延迟至首条 DML 才建表”的线上任务形态，是否需要改为表不存在时统一 `WARN` 跳过（待后续 `createTable` 使用引擎已更新的 `TapTable` 建表）？
+1. **日志告警前缀**：已采用 `[paimon-ddl]` 统一结构化日志前缀（`event=... table=... field=... policy=... action=WARN/ALTER reasonCode=... detail=...`），严禁打印行值。
+2. **表不存在（`TableNotExistException`）行为**：已按 §5.3.1 默认走 `incompatibleDdlPolicy`（`FAIL` 抛 `TABLE_NOT_EXISTS` 并记录 sticky failure，`SKIP` 记警告跳过）。
+3. **实施阶段补充发现（已修复并加回归）**：`tapdata-api` `TapTable#primaryKeys(boolean)`（`L226-232`）使用 `TreeMap` 按 `primaryKeyPos` 排序，当 `TapField` 设 `primaryKey=true` 但 `primaryKeyPos=null` 时抛 NPE；`PaimonTableKeyRoles#extractSourcePrimaryKeys` 已增加空安全回退扫描并配套单元回归。
+4. **验证基线（2026-11-29）**：模块 `clean package`（`-Dtest='*Test,!PaimonSpark35*Test,!PaimonRustFsIntegrationTest'`）**1,398 项全绿，0 失败、0 错误、0 跳过**（含新增 9 个 DDL 测试类 42 项测试）。

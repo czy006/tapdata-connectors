@@ -265,3 +265,17 @@ SUM/AVG 对所有数值类型返回 BigDecimal，AVG 使用 DECIMAL128 舍入。
 回收 WARN/ERROR 同时转发到有界异步任务日志；日志后端阻塞或队列饱和仍可能丢失事件，
 关闭摘要中的 `droppedLogs` 可辅助观察。容量或挂载问题需使用引擎账号，在相同挂载命名空间下
 结合 `df -hT`、`df -i`、`findmnt -T <directory>`、`namei -l <directory>` 检查。
+
+## 目标端 Schema Evolution（DDL 变更同步）
+
+作为 TapData 目标端时，Paimon Plus 支持将 3 类字段级 DDL 事件映射为 Apache Paimon 1.3.2 的 `Catalog#alterTable` 变更：
+
+- **新增列（`TapNewFieldEvent`）**：支持单次多列新增；按 Paimon 1.3.2 限制自动将 `NOT NULL` 放宽为可空，保留列注释，并对默认值与主键标记输出 `[paimon-ddl]` 警告后忽略。
+- **列重命名（`TapAlterFieldNameEvent`）**：重命名普通列并保留 Paimon 底层 `fieldId`，历史文件数据自动映射到新列名。
+- **修改列属性（`TapAlterFieldAttributesEvent`）**：支持无损类型扩宽（如 `INT -> BIGINT`、`FLOAT -> DOUBLE`、`DECIMAL` 整数位与小数位同时不缩窄、`VARCHAR`/`VARBINARY` 扩长、`TIMESTAMP` 精度提升，以及表未禁用显式强转时的标量 → `STRING`）、非主键列 `NOT NULL -> NULL` 放宽以及列注释更新。当现有 Paimon 变长列已能无损容纳目标类型（如 `STRING -> VARCHAR(20)`、`VARCHAR(50) -> VARCHAR(20)`）时直接跳过，避免读时截断历史数据。
+
+**不支持与受保护项说明：**
+- **删列（`TapDropFieldEvent`）**：默认不注册删列能力，以保护湖表历史数据与下游分析查询。
+- **在线主键变更**：Paimon 1.3.2 不支持在线修改主键，无论策略开关为何值，均仅输出 `[paimon-ddl]` 警告日志并跳过，不阻断任务。收紧 `NULL -> NOT NULL`、默认值、CHECK/通用约束变更同样仅记警告跳过。
+- **不兼容 DDL 处理策略（`incompatibleDdlPolicy`）**：位于目标节点配置（支持单表覆盖），默认 `FAIL`（报错阻断任务），可选 `SKIP`（记警告并跳过）。覆盖物理或路由不兼容变更（有损/跨族类型变更、重命名或修改主键/分区键/分桶键/`_hash_key` 源主键/`rowkind.field`/`record-level.time-field`、系统保留列名冲突、重放类型冲突等）。选择 `SKIP` 时保留原 Paimon 表结构继续同步；若后续 DML 数据无法写入旧结构，写入校验层仍会拦截避免静默写坏数据。
+- **重放幂等性**：在异步位点回调（`flush_offset_callback`）机制下，任务异常重启可能重放已生效的 DDL；已存在且类型兼容的 `ADD` 以及旧列缺失、新列已存在且类型兼容的 `RENAME` 会输出警告并幂等跳过。

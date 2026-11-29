@@ -230,3 +230,17 @@ WARN/ERROR reclaim events also use the bounded asynchronous task logger. Under l
 blockage or queue saturation, events can still be dropped; check `droppedLogs` at shutdown.
 For capacity/mount issues, run `df -hT`, `df -i`, `findmnt -T <directory>` and
 `namei -l <directory>` as the engine account in the same mount namespace.
+
+## Target Schema Evolution (DDL Sync)
+
+When acting as a TapData target, Paimon Plus maps three field-level DDL events to Apache Paimon 1.3.2 `Catalog#alterTable`:
+
+- **Add column (`TapNewFieldEvent`)**: Adds one or more columns as nullable (Paimon 1.3.2 forbids `NOT NULL` on `ADD COLUMN`), preserving column comments and ignoring column defaults / primary-key flags with a `[paimon-ddl]` warning.
+- **Rename column (`TapAlterFieldNameEvent`)**: Renames regular columns while preserving Paimon `fieldId` for historical data read-back.
+- **Alter column attributes (`TapAlterFieldAttributesEvent`)**: Supports lossless type widening (e.g., `INT -> BIGINT`, `FLOAT -> DOUBLE`, `DECIMAL` monotonic widening, `VARCHAR`/`VARBINARY` widening, `TIMESTAMP` precision widening, and scalar -> `STRING` when explicit casting is enabled), relaxing `NOT NULL -> NULL` on non-primary-key columns, and updating column comments. Variable-length shrinks where the existing Paimon column is already a superset (such as `STRING -> VARCHAR(20)` or `VARCHAR(50) -> VARCHAR(20)`) are skipped without altering schema to prevent read-time truncation.
+
+**Unsupported / Protected Changes:**
+- **Drop column (`TapDropFieldEvent`)** is intentionally not registered so historical lake data is preserved.
+- **Primary key changes** are not supported online by Paimon 1.3.2 and always log a `[paimon-ddl]` warning and skip (never fail the task). Tightening `NULL -> NOT NULL`, default values, and check/constraint changes also log a warning and skip.
+- **Incompatible DDL Policy (`incompatibleDdlPolicy`)**: Configured on the target node (with per-table override). Default `FAIL` stops the task on physically or routing-incompatible changes (lossy type narrowing/cross-family casts, renaming or altering primary/partition/bucket/`_hash_key` source PK/`rowkind.field`/`record-level.time-field` columns, reserved system column names, or replay type conflicts). Setting `SKIP` logs a `[paimon-ddl]` warning and keeps the existing Paimon schema; subsequent DML continues if incoming values still fit the existing Paimon column type, or fails at write validation if keys/values cannot be converted.
+- **Replay Idempotency**: Because DDL offsets advance on subsequent asynchronous offset callbacks, already-applied `ADD` (same/wider existing type) and `RENAME` (`before` absent, `after` present and type-compatible) events are skipped idempotently with a warning on crash recovery.
