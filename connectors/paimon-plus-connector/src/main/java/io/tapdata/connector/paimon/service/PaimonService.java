@@ -21,7 +21,11 @@ import io.tapdata.connector.paimon.schema.PaimonRowKindField;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import io.tapdata.connector.paimon.config.PaimonConfig;
+import io.tapdata.connector.paimon.config.PaimonIncompatibleDdlPolicy;
 import io.tapdata.connector.paimon.config.PaimonWriteOptions;
+import io.tapdata.connector.paimon.ddl.PaimonSchemaEvolutionExecutor;
+import io.tapdata.connector.paimon.ddl.PaimonSchemaEvolutionPlan;
+import io.tapdata.connector.paimon.ddl.PaimonTableDdlHost;
 import io.tapdata.connector.paimon.exception.PaimonDynamicBucketPollutedException;
 import io.tapdata.connector.paimon.exception.PaimonFatalWriteException;
 import io.tapdata.connector.paimon.util.PaimonSpillDirCleaner;
@@ -81,7 +85,7 @@ import java.util.stream.Collectors;
  *
  * @author Tapdata
  */
-public class PaimonService implements AutoCloseable {
+public class PaimonService implements AutoCloseable, PaimonTableDdlHost {
 
     /** Hadoop S3A fast-upload scratch directory; also settable from S3 advanced properties. */
     static final String S3A_BUFFER_DIR = "fs.s3a.buffer.dir";
@@ -164,6 +168,7 @@ public class PaimonService implements AutoCloseable {
     private final Set<String> drainingTables = ConcurrentHashMap.newKeySet();
     // ===== Micro-batch, offset barrier, scheduler, and lifecycle =====
     private final PaimonMicroBatchCoordinator microBatchCoordinator;
+    private final PaimonSchemaEvolutionExecutor schemaEvolutionExecutor;
     private final PaimonServiceLifecycle lifecycle = new PaimonServiceLifecycle();
     private final PaimonAsyncCommitScheduler asyncCommitScheduler;
     private final LongSupplier clock;
@@ -259,6 +264,26 @@ public class PaimonService implements AutoCloseable {
                 schedulerExecutorFactory,
                 this::flushScheduledTable,
                 this::recordStickyFailure);
+        this.schemaEvolutionExecutor = new PaimonSchemaEvolutionExecutor(this, log);
+    }
+
+    public PaimonSchemaEvolutionExecutor schemaEvolutionExecutor() {
+        return schemaEvolutionExecutor;
+    }
+
+    @Override
+    public String database() {
+        return config.getDatabase();
+    }
+
+    @Override
+    public PaimonIncompatibleDdlPolicy incompatibleDdlPolicy(String tableName) {
+        return config.resolveIncompatibleDdlPolicy(tableName);
+    }
+
+    @Override
+    public boolean isHashKeyEnabled(String tableName) {
+        return Boolean.TRUE.equals(config.getHashKey(tableName));
     }
 
     /**
@@ -984,65 +1009,61 @@ public class PaimonService implements AutoCloseable {
         }
     }
 
-    private void runTableDdl(String tableKey, String tableName, TableDdlAction action)
-            throws Exception {
+    @Override
+    public void executeSchemaEvolution(
+            String tableName, SchemaEvolutionPlannerCallback plannerCallback) throws Exception {
+        Objects.requireNonNull(plannerCallback, "plannerCallback");
+        String database = config.getDatabase();
+        String tableKey = database + "." + tableName;
+        Identifier identifier = Identifier.create(database, tableName);
         try (PaimonServiceLifecycle.Ingress ignored = enterIngress("DDL")) {
             throwIfStickyWriteFailure();
             List<PaimonMicroBatchCoordinator.CallbackReservation> ready = new ArrayList<>();
+            boolean[] drainSucceeded = new boolean[] {false};
             Throwable ddlFailure = null;
-            boolean drainSucceeded = false;
-            // 释放必须有正向结果；drain 失败时 Context 仍归 Service 管理，不能交出 owner。
-            boolean releasePhysicalOwner = false;
-            PaimonTableWriteContext detachedContext = null;
             Object lock = commitLocks.computeIfAbsent(tableKey, key -> new Object());
             synchronized (lock) {
-                if (!drainingTables.add(tableKey)) {
+                if (drainingTables.contains(tableKey)) {
                     throw new IllegalStateException("Table DDL is already in progress for " + tableKey);
                 }
+                FileStoreTable liveTable = null;
                 try {
-                    ready.addAll(flushTableLocked(tableKey, "DDL", false));
-                    drainSucceeded = true;
-                    detachedContext = tableWriteContexts.remove(tableKey);
-                    if (detachedContext == null) {
-                        // 无本地 Context 的 DDL 仍会修改同一物理表；必须与其他 Service 的
-                        // writer 共用 owner 准入。临时 truncate 也走原生 snapshot 提交路径。
-                        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/TableCommitImpl.java#L174
-                        Table ddlTable;
-                        try { ddlTable = stopController.call("catalog getTable", () -> catalog.getTable(Identifier.create(config.getDatabase(), tableName))); }
-                        catch (Catalog.TableNotExistException absent) { return; }
-                        // drop 不创建 committer；truncate 在 action 内校验原生选项后再创建。
-                        registerPhysicalTableOwner(tableKey, (FileStoreTable) ddlTable);
-                        releasePhysicalOwner = true;
-                    } else {
-                        try {
-                            detachedContext.close();
-                        } finally {
-                            releasePhysicalOwner = detachedContext.cleanupComplete();
-                            if (!releasePhysicalOwner) {
-                                unsafeResourceOwners.add(tableKey);
-                                tableWriteContexts.put(tableKey, detachedContext);
-                            }
-                        }
-
-                    }
-                    stopController.run("DDL action", action::run);
+                    Table loaded =
+                            stopController.call(
+                                    "catalog getTable", () -> catalog.getTable(identifier));
+                    liveTable = requireWriteTable(identifier, loaded);
+                } catch (Catalog.TableNotExistException absent) {
+                    liveTable = null;
                 } catch (Exception | Error failure) {
-                    ddlFailure = failure;
                     recordStickyFailure(failure);
-                } finally {
-                    invalidateTableDerivedCaches(tableName);
-                    if (releasePhysicalOwner && !unsafeResourceOwners.contains(tableKey)
-                            && !stopController.isRetained() && !stopController.expired()) {
-                        unregisterPhysicalTableOwner(tableKey);
-                    }
-                    if (drainSucceeded && !stopController.isRetained() && !stopController.expired()) {
-                        microBatchCoordinator.clearWriterDerivedStateAfterDdl(tableKey);
-                    }
-                    dynamicSourceIngressGuards.remove(tableKey);
-                    drainingTables.remove(tableKey);
+                    rethrow(failure);
                 }
+
+                PaimonSchemaEvolutionPlan plan = null;
+                try {
+                    plan =
+                            plannerCallback.plan(
+                                    tableKey, liveTable == null ? null : liveTable.schema());
+                } catch (Exception | Error failure) {
+                    recordStickyFailure(failure);
+                    rethrow(failure);
+                }
+                if (plan == null || !plan.requiresCatalogAlter()) {
+                    return;
+                }
+
+                final List<org.apache.paimon.schema.SchemaChange> changes = plan.changes();
+                ddlFailure =
+                        executeDrainedDdlLocked(
+                                tableKey,
+                                tableName,
+                                liveTable,
+                                true,
+                                ready,
+                                drainSucceeded,
+                                () -> catalog.alterTable(identifier, changes, false));
             }
-            if (drainSucceeded && !stopController.isRetained() && !stopController.expired()) {
+            if (drainSucceeded[0] && !stopController.isRetained() && !stopController.expired()) {
                 executeCallbacks(ready, false);
             }
             asyncCommitScheduler.stateChanged();
@@ -1050,6 +1071,114 @@ public class PaimonService implements AutoCloseable {
                 rethrow(ddlFailure);
             }
         }
+    }
+
+    private void runTableDdl(String tableKey, String tableName, TableDdlAction action)
+            throws Exception {
+        try (PaimonServiceLifecycle.Ingress ignored = enterIngress("DDL")) {
+            throwIfStickyWriteFailure();
+            List<PaimonMicroBatchCoordinator.CallbackReservation> ready = new ArrayList<>();
+            boolean[] drainSucceeded = new boolean[] {false};
+            Throwable ddlFailure;
+            Object lock = commitLocks.computeIfAbsent(tableKey, key -> new Object());
+            synchronized (lock) {
+                ddlFailure =
+                        executeDrainedDdlLocked(
+                                tableKey,
+                                tableName,
+                                null,
+                                false,
+                                ready,
+                                drainSucceeded,
+                                action);
+            }
+            if (drainSucceeded[0] && !stopController.isRetained() && !stopController.expired()) {
+                executeCallbacks(ready, false);
+            }
+            asyncCommitScheduler.stateChanged();
+            if (ddlFailure != null) {
+                rethrow(ddlFailure);
+            }
+        }
+    }
+
+    private Throwable executeDrainedDdlLocked(
+            String tableKey,
+            String tableName,
+            FileStoreTable preLoadedTable,
+            boolean abortOnMissingTable,
+            List<PaimonMicroBatchCoordinator.CallbackReservation> ready,
+            boolean[] drainSucceeded,
+            TableDdlAction action) {
+        Throwable ddlFailure = null;
+        // 释放必须有正向结果；drain 失败时 Context 仍归 Service 管理，不能交出 owner。
+        boolean releasePhysicalOwner = false;
+        if (!drainingTables.add(tableKey)) {
+            throw new IllegalStateException("Table DDL is already in progress for " + tableKey);
+        }
+        try {
+            ready.addAll(flushTableLocked(tableKey, "DDL", false));
+            drainSucceeded[0] = true;
+            PaimonTableWriteContext detachedContext = tableWriteContexts.remove(tableKey);
+            if (detachedContext == null) {
+                // 无本地 Context 的 DDL 仍会修改同一物理表；必须与其他 Service 的
+                // writer 共用 owner 准入。临时 truncate 也走原生 snapshot 提交路径。
+                // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/TableCommitImpl.java#L174
+                FileStoreTable ddlTable = preLoadedTable;
+                if (ddlTable == null) {
+                    Table loaded;
+                    try {
+                        loaded =
+                                stopController.call(
+                                        "catalog getTable",
+                                        () ->
+                                                catalog.getTable(
+                                                        Identifier.create(
+                                                                config.getDatabase(), tableName)));
+                    } catch (Catalog.TableNotExistException absent) {
+                        if (abortOnMissingTable) {
+                            throw absent;
+                        }
+                        return null;
+                    }
+                    ddlTable = (FileStoreTable) loaded;
+                }
+                // drop 不创建 committer；truncate 在 action 内校验原生选项后再创建。
+                registerPhysicalTableOwner(tableKey, ddlTable);
+                releasePhysicalOwner = true;
+            } else {
+                try {
+                    detachedContext.close();
+                } finally {
+                    releasePhysicalOwner = detachedContext.cleanupComplete();
+                    if (!releasePhysicalOwner) {
+                        unsafeResourceOwners.add(tableKey);
+                        tableWriteContexts.put(tableKey, detachedContext);
+                    }
+                }
+                if (!releasePhysicalOwner) {
+                    throw new IllegalStateException(
+                            "Cannot execute table DDL while previous writer cleanup is incomplete for "
+                                    + tableKey);
+                }
+            }
+            stopController.run("DDL action", action::run);
+        } catch (Exception | Error failure) {
+            ddlFailure = failure;
+            recordStickyFailure(failure);
+        } finally {
+            invalidateTableDerivedCaches(tableName);
+            if (releasePhysicalOwner && !unsafeResourceOwners.contains(tableKey)
+                    && !stopController.isRetained() && !stopController.expired()) {
+                unregisterPhysicalTableOwner(tableKey);
+            }
+            if (drainSucceeded[0] && !stopController.isRetained() && !stopController.expired()) {
+                microBatchCoordinator.clearWriterDerivedStateAfterDdl(tableKey);
+            }
+            dynamicSourceIngressGuards.remove(tableKey);
+            drainingTables.remove(tableKey);
+        }
+        return ddlFailure;
     }
 
     /**

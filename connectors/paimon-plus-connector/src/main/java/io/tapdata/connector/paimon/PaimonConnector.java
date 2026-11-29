@@ -9,8 +9,11 @@ import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.ControlEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.ddl.index.TapCreateIndexEvent;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapCreateTableEvent;
 import io.tapdata.entity.event.ddl.table.TapDropTableEvent;
+import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapTable;
@@ -202,6 +205,9 @@ public class PaimonConnector extends ConnectorBase {
         connectorFunctions.supportDropTable(this::dropTable);
         connectorFunctions.supportCreateIndex(this::createIndex);
         connectorFunctions.supportClearTable(this::clearTable);
+        connectorFunctions.supportNewFieldFunction(this::newField);
+        connectorFunctions.supportAlterFieldNameFunction(this::alterFieldName);
+        connectorFunctions.supportAlterFieldAttributesFunction(this::alterFieldAttributes);
         connectorFunctions.supportProcessControlFunction(this::processControl);
         connectorFunctions.supportAfterInitialSync(this::afterInitialSync);
 
@@ -430,6 +436,28 @@ public class PaimonConnector extends ConnectorBase {
         log.info("Clearing Paimon table: " + tableName);
         paimonService.clearTable(tableName);
         log.info("Table cleared successfully: " + tableName);
+    }
+
+    private void newField(TapConnectorContext connectorContext, TapNewFieldEvent newFieldEvent)
+            throws Throwable {
+        paimonService.schemaEvolutionExecutor().executeNewField(connectorContext, newFieldEvent);
+    }
+
+    private void alterFieldName(
+            TapConnectorContext connectorContext, TapAlterFieldNameEvent alterFieldNameEvent)
+            throws Throwable {
+        paimonService
+                .schemaEvolutionExecutor()
+                .executeAlterFieldName(connectorContext, alterFieldNameEvent);
+    }
+
+    private void alterFieldAttributes(
+            TapConnectorContext connectorContext,
+            TapAlterFieldAttributesEvent alterFieldAttributesEvent)
+            throws Throwable {
+        paimonService
+                .schemaEvolutionExecutor()
+                .executeAlterFieldAttributes(connectorContext, alterFieldAttributesEvent);
     }
 
     /**
