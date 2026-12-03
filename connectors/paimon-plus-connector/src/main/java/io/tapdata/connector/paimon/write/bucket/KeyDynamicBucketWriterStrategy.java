@@ -1,6 +1,8 @@
 package io.tapdata.connector.paimon.write.bucket;
-import io.tapdata.connector.paimon.util.PaimonFailures;
+
 import io.tapdata.connector.paimon.schema.PaimonRowKindField;
+import io.tapdata.connector.paimon.service.PaimonGuardedReader;
+import io.tapdata.connector.paimon.util.PaimonFailures;
 import io.tapdata.connector.paimon.write.PaimonTableWriteContextFactory.IncompleteCleanupException;
 
 import org.apache.paimon.crosspartition.GlobalIndexAssigner;
@@ -37,7 +39,9 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
                 Objects.requireNonNull(runtimeFactory, "runtimeFactory");
         this.assigner =
                 Objects.requireNonNull(
-                        stopScope.create("allocate global index assigner", () -> runtime.createGlobalIndexAssigner(table)), "globalIndexAssigner");
+                        stopScope.allocateForRollback("allocate global index assigner",
+                                () -> runtime.createGlobalIndexAssigner(table)),
+                        "globalIndexAssigner");
         try {
             stopScope.run("open global index assigner", () -> assigner.open(
                     0L,
@@ -53,7 +57,7 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
                 // 原生 close 失败不构成清理证明，向 Factory 传递同一不完整信号并保留 IO。
                 // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L114
                 // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L276
-                stopScope.run("rollback global index assigner", assigner::close);
+                stopScope.teardown(assigner::close);
             } catch (Exception | Error closeError) {
                 if (closeError != e) { PaimonFailures.append(e, closeError); }
                 throw new IncompleteCleanupException(tableKey, e);
@@ -74,8 +78,10 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
     private void bootstrap(PaimonBucketWriterRuntimeFactory runtimeFactory) throws Exception {
         Long snapshotBefore = stopScope.call("index bootstrap snapshot before",
                 () -> table.snapshotManager().latestSnapshotIdFromFileSystem());
-        try (RecordReader<InternalRow> reader = new io.tapdata.connector.paimon.service.PaimonGuardedReader<>(
-                stopScope.create("allocate index bootstrap reader", () -> runtimeFactory.createIndexBootstrapReader(table)), stopScope, false)) {
+        RecordReader<InternalRow> reader = new PaimonGuardedReader<>(
+                stopScope.allocateForRollback("allocate index bootstrap reader",
+                        () -> runtimeFactory.createIndexBootstrapReader(table)), stopScope, false);
+        try (AutoCloseable closeReader = () -> stopScope.teardown(reader::close)) {
             RecordReader.RecordIterator<InternalRow> batch;
             while ((batch = reader.readBatch()) != null) {
                 try {
@@ -85,7 +91,7 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
                         stopScope.run("bootstrap global key", () -> assigner.bootstrapKey(key));
                     }
                 } finally {
-                    batch.releaseBatch();
+                    stopScope.teardown(batch::releaseBatch);
                 }
             }
         }

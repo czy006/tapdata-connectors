@@ -4,13 +4,15 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 只保存已分配但未证明关闭的资源；失败根直到进程退出始终强可达，没有 TTL/reaper。 */
+/** Holds allocated resources until close is proven, including handles bound after a timeout. */
 public final class PaimonStopResources {
     private static final Map<PaimonStopController, Object> RETAINED = new ConcurrentHashMap<>();
+    private static final Map<Scope, Throwable> FAILED_CLEANUP = new ConcurrentHashMap<>();
     private final Map<Slot, Object> allocated = new IdentityHashMap<>();
     private static final Object CONSTRUCTING = new Object();
 
     static void retain(PaimonStopController controller, Object root) { RETAINED.putIfAbsent(controller, root); }
+    static void releaseRetained(PaimonStopController controller) { RETAINED.remove(controller); }
     static Object retainedRoot(PaimonStopController controller) { return RETAINED.get(controller); }
     public static int retainedCount() { return RETAINED.size(); }
 
@@ -40,33 +42,64 @@ public final class PaimonStopResources {
         }
         public static Scope standalone(String name) {
             return new PaimonStopResources().scope(name,
-                    new PaimonStopController(name, 180, 120, 30));
+                    new PaimonStopController(name, 60));
         }
         public PaimonStopController controller() { return controller; }
         public Slot reserve(String name) { return handles.reserve(name); }
         public <T> T create(String name, PaimonStopController.CheckedSupplier<T> factory) throws Exception {
+            T result = allocateForRollback(name, factory);
+            controller.checkAction("publish " + name);
+            return result;
+        }
+
+        /** The caller owns rollback of the returned handle and must check before publishing it. */
+        public <T> T allocateForRollback(String name, PaimonStopController.CheckedSupplier<T> factory) throws Exception {
             Slot slot = reserve(name);
             boolean bound = false;
             try {
                 T result = controller.call(name, factory);
-                slot.bind(result); // 即使超时已发布，迟到资源也必须绑定，不能先检查 frozen。
+                slot.bind(result);
                 bound = true;
-                controller.checkAction("publish " + name);
                 return result;
             } finally {
                 if (!bound) { slot.released(); }
             }
         }
+
+        public boolean hasRetainedFailure() { return FAILED_CLEANUP.containsKey(this); }
+
         public <T> T call(String name, PaimonStopController.CheckedSupplier<T> action) throws Exception {
-            return controller.call(name, action);
+            return closing.get() == null ? controller.call(name, action) : action.get();
         }
         public void run(String name, PaimonStopController.CheckedRunnable action) throws Exception {
-            controller.run(name, action);
+            if (closing.get() == null) { controller.run(name, action); }
+            else { action.run(); }
         }
-        public void check(String name) { controller.checkAction(name); }
+        public void check(String name) { if (closing.get() == null) { controller.checkAction(name); } }
+        public void retainCleanupFailure(Throwable failure) {
+            FAILED_CLEANUP.putIfAbsent(this, failure);
+        }
+
+        private final ThreadLocal<Boolean> closing = new ThreadLocal<>();
+
+        /** A resource owner calls this only after it has sealed ingress and observed its users exit. */
+        public void teardown(PaimonStopController.CheckedRunnable action) throws Exception {
+            closing.set(Boolean.TRUE);
+            try { action.run(); }
+            finally { closing.remove(); }
+        }
+
         /** 整个 scope 的资源全部取得实际关闭证明后使用，不能在失败 finally 中调用。 */
-        public void completed() { completed = true; registration.released(); }
-        public void retain(Throwable failure) { controller.retain(failure, this); }
+        public void completed() {
+            completed = true;
+            registration.released();
+            FAILED_CLEANUP.remove(this);
+        }
+
+        public void retain(Throwable failure) {
+            retainCleanupFailure(failure);
+            controller.retain(failure, this);
+        }
     }
 
     public static final class Slot {

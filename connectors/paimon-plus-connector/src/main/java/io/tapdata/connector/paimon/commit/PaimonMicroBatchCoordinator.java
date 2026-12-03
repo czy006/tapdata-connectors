@@ -71,6 +71,7 @@ public final class PaimonMicroBatchCoordinator {
                 state.commitIntervalBaseTimeMs = nowMs;
             }
             for (String sourceLane : sourceLanes) {
+                state.firstAcceptedGenerationBySource.putIfAbsent(sourceLane, state.acceptedGeneration);
                 state.lastAcceptedGenerationBySource.put(
                         sourceLane, state.acceptedGeneration);
             }
@@ -153,6 +154,25 @@ public final class PaimonMicroBatchCoordinator {
         synchronized (lock) {
             MutableTableState state = table(tableKey);
             return new TableSnapshot(state);
+        }
+    }
+
+    /** A returned Engine callback supplies no durable checkpoint, so keep the whole observed lane. */
+    public Set<String> committedTablesInReplayWindow(String tableKey) {
+        synchronized (lock) {
+            MutableTableState affected = tables.get(tableKey);
+            Set<String> result = new LinkedHashSet<>();
+            if (affected == null) { return result; }
+            for (String sourceLane : affected.lastAcceptedGenerationBySource.keySet()) {
+                for (Map.Entry<String, MutableTableState> entry : tables.entrySet()) {
+                    MutableTableState table = entry.getValue();
+                    Long first = table.firstAcceptedGenerationBySource.get(sourceLane);
+                    if (first != null && first <= table.committedGeneration) {
+                        result.add(entry.getKey());
+                    }
+                }
+            }
+            return result;
         }
     }
 
@@ -307,7 +327,15 @@ public final class PaimonMicroBatchCoordinator {
                 return false;
             }
             lane.inFlight.consumerStarted = true;
+            lane.inFlight.consumerExecuting = true;
             return true;
+        }
+    }
+
+    public void markConsumerExited(CallbackReservation reservation) {
+        synchronized (lock) {
+            LaneOffsetState lane = lanes.get(reservation.sourceLane);
+            if (matches(lane, reservation)) { lane.inFlight.consumerExecuting = false; }
         }
     }
 
@@ -322,6 +350,23 @@ public final class PaimonMicroBatchCoordinator {
         synchronized (lock) {
             LaneOffsetState lane = lanes.get(sourceLane);
             return lane != null && lane.pending != null;
+        }
+    }
+
+    public boolean hasUnconfirmedOffset(String tableKey, boolean newCallbacksAllowed) {
+        synchronized (lock) {
+            for (LaneOffsetState lane : lanes.values()) {
+                if (lane.inFlight != null
+                        && lane.inFlight.heartbeat.requiredGenerationByTable.containsKey(tableKey)
+                        && (newCallbacksAllowed || lane.inFlight.consumerExecuting)) {
+                    return true;
+                }
+                if (newCallbacksAllowed && lane.pending != null
+                        && lane.pending.requiredGenerationByTable.containsKey(tableKey)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -615,6 +660,10 @@ public final class PaimonMicroBatchCoordinator {
             return pendingCommit;
         }
 
+        public boolean hasMultipleSourceLanes() {
+            return lastAcceptedGenerationBySource.size() > 1;
+        }
+
         public long lastAcceptedGeneration(String sourceLane) {
             Long value = lastAcceptedGenerationBySource.get(sourceLane);
             return value == null ? 0L : value;
@@ -664,6 +713,7 @@ public final class PaimonMicroBatchCoordinator {
         private long committedGeneration;
         private CommitTarget pendingCommitTarget;
         private boolean cdcEligible;
+        private final Map<String, Long> firstAcceptedGenerationBySource = new LinkedHashMap<>();
         private final Map<String, Long> lastAcceptedGenerationBySource =
                 new LinkedHashMap<>();
     }
@@ -691,6 +741,7 @@ public final class PaimonMicroBatchCoordinator {
         private final HeartbeatState heartbeat;
         private final long token;
         private boolean consumerStarted;
+        private boolean consumerExecuting;
 
         private InFlightHeartbeat(HeartbeatState heartbeat, long token) {
             this.heartbeat = heartbeat;

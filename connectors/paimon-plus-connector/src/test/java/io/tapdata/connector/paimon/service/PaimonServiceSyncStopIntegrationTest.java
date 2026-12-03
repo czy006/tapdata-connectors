@@ -1,11 +1,13 @@
 package io.tapdata.connector.paimon.service;
 
-import io.tapdata.connector.paimon.util.SpillTestSupport;
+import io.tapdata.connector.paimon.commit.PaimonAsyncCommitScheduler;
 import io.tapdata.connector.paimon.commit.PaimonServiceLifecycle;
 import io.tapdata.connector.paimon.config.PaimonConfig;
+import io.tapdata.connector.paimon.fs.PaimonGuardedFileIO;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContract;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContractResolver;
 import io.tapdata.connector.paimon.util.PaimonSpillDirCleaner;
+import io.tapdata.connector.paimon.util.SpillTestSupport;
 import io.tapdata.connector.paimon.write.PaimonCompactionLifecycle;
 import io.tapdata.connector.paimon.write.PaimonNativeWriteAccess;
 import io.tapdata.connector.paimon.write.PaimonStreamTableCommitter;
@@ -16,11 +18,13 @@ import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategyContex
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategyFactory;
 import io.tapdata.entity.logger.Log;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.compact.CompactResult;
+import org.apache.paimon.compact.CompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -29,17 +33,28 @@ import org.apache.paimon.disk.BufferFileWriter;
 import org.apache.paimon.disk.FileIOChannel;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.fs.AsyncPositionOutputStream;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.StreamTableScan;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -48,17 +63,21 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -68,10 +87,18 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
-/** S03/S13：使用本地文件表、真实 Compaction Spill 和 Service.close 验证完整同步停止。 */
+/** Paimon 1.3.2 的真实文件表、Spill 用户和原生 Changelog 恢复。 */
 class PaimonServiceSyncStopIntegrationTest {
     private static final String TABLE_NAME = "service_sync_stop";
     private static final String TABLE_KEY = "default." + TABLE_NAME;
@@ -81,67 +108,258 @@ class PaimonServiceSyncStopIntegrationTest {
     java.nio.file.Path tempDir;
 
     @Test
-    void realSpillMustKeepCloseAndOwnerWaitingBeyondThirtySecondsWithInfoProgress()
-            throws Exception {
+    void realSpillOutlivesDetachedStopAndRetiresOnlyAfterItsNativeUserExits() throws Exception {
         try (Fixture fixture = new Fixture(true, false)) {
             fixture.seedAndStartRealCompaction();
             long businessSnapshot = latestSnapshot(fixture.table).id();
+            assertSecondOwnerRejected(fixture.contender, fixture.table);
+
             fixture.startClose();
             awaitStopping(fixture.service, fixture.closeReturned);
-            long observationStarted = System.nanoTime();
-            long observationDeadline = observationStarted + TimeUnit.SECONDS.toNanos(35L);
+            awaitCondition(fixture.context::compactionCancellationRequested);
+            awaitCondition(() -> tryRegisterOwner(fixture.contender, fixture.table));
+            assertFalse(fixture.compaction.compactionExecutor().isTerminated());
+            assertEquals(0, fixture.io.closeCount.get());
+            assertSpillProtectionPresent(fixture.spillDirectories);
+            assertEquals(0, SpillTestSupport.runStartupCleanup(fixture.spillDirectories,
+                    (dir, bytes) -> { throw new AssertionError("活跃 Spill 被 stale cleaner 删除：" + dir); }));
 
-            // S03 刻意使用真实 35 秒，不用伪时钟把旧 30 秒 deadline 缩短成另一个短超时。
-            // Spill latch 在这整个窗口始终未放行，检查的是 Service 调用者的实际返回行为。
-            while (System.nanoTime() < observationDeadline) {
-                long remaining = observationDeadline - System.nanoTime();
-                assertFalse(fixture.closeReturned.await(
-                                Math.min(TimeUnit.SECONDS.toNanos(5L), Math.max(1L, remaining)),
-                                TimeUnit.NANOSECONDS),
-                        "真实 Compaction 尚未退出，Service.close 不得在 30 秒或其他期限返回");
-                assertTrue(fixture.closer.isAlive());
-                assertNull(fixture.closeFailure.get());
-                assertFalse(fixture.compaction.compactionExecutor().isTerminated());
-                assertEquals(0, fixture.io.closeCount.get());
-                assertEquals(0, SpillTestSupport.runStartupCleanup(fixture.spillDirectories,
-                        (dir, bytes) -> { throw new AssertionError("活跃 Spill 被 stale cleaner 删除：" + dir); }));
-                assertSpillProtectionPresent(fixture.spillDirectories);
-                assertSecondOwnerRejected(fixture.contender, fixture.table);
-                assertEquals(0L, normalExitCount(fixture.infos), "等待期间不能打印正常退出");
-            }
-            assertTrue(System.nanoTime() - observationStarted >= TimeUnit.SECONDS.toNanos(35L));
-
-            List<InfoEvent> progress = fixture.infos.stream()
-                    .filter(event -> event.atNanos >= observationStarted)
-                    .filter(event -> event.message.contains(TABLE_KEY))
-                    .filter(event -> event.message.contains("phase="))
-                    .filter(event -> event.message.contains("elapsedMs="))
-                    .collect(Collectors.toList());
-            assertTrue(progress.size() >= 5, "35 秒等待必须持续输出 INFO 进度，实际=" + progress);
-            assertTrue(progress.stream().allMatch(event -> event.message.contains("owner=")));
-            assertTrue(progress.stream().allMatch(event -> event.message.contains("phaseElapsedMs=")));
-            long previousProgress = observationStarted;
-            for (InfoEvent event : progress) {
-                assertTrue(event.atNanos - previousProgress <= TimeUnit.SECONDS.toNanos(10L),
-                        "每 5 秒心跳允许调度余量，但不允许长时间静默：" + progress);
-                previousProgress = event.atNanos;
-            }
-            assertTrue(progress.get(progress.size() - 1).atNanos
-                            >= observationDeadline - TimeUnit.SECONDS.toNanos(10L),
-                    "长时间等待末段仍必须有 INFO，不能只在开始打印一次");
+            fixture.stopClock.addAndGet(TimeUnit.SECONDS.toNanos(60));
+            fixture.awaitClose();
+            awaitCondition(() -> fixture.hasStopEvent("outcome=SUCCESS_COMPACTION_DETACHED"));
+            assertDoesNotThrow(fixture.service::close);
+            assertFalse(fixture.context.cleanupComplete());
+            assertEquals(0, fixture.io.closeCount.get());
+            assertSpillProtectionPresent(fixture.spillDirectories);
+            assertEquals(businessSnapshot, latestSnapshot(fixture.table).id());
 
             fixture.io.releaseSpill.countDown();
-            assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS), "放行后完整停止没有结束");
-            joinAndAssertStopped(fixture.closer);
-            assertNull(fixture.closeFailure.get());
+            PaimonServiceLifecycle lifecycle = serviceLifecycle(fixture.service);
+            awaitCondition(() -> lifecycle.state() == PaimonServiceLifecycle.State.CLOSED);
             assertCompletedSnapshotAndCleanup(fixture, businessSnapshot);
-            assertEquals(1L, normalExitCount(fixture.infos), "只有唯一终态发布者打印正常退出");
-            assertDoesNotThrow(fixture.service::close);
-            assertDoesNotThrow(fixture.service::close);
-            assertEquals(1L, normalExitCount(fixture.infos), "重复 close 不得重复打印正常退出");
-            assertDoesNotThrow(() -> registerOwner(fixture.contender, fixture.table),
-                    "旧 Context 完整清理后，同 JVM 新代才能取得物理表 owner");
+            assertEquals(1L, normalExitCount(fixture.infos));
         }
+    }
+
+    @Test
+    void nativeAsyncAbortKeepsDropAndCatalogFencedUntilTheRawWriteExits() throws Exception {
+        try (Fixture fixture = new Fixture(false, false);
+                Catalog dropCatalog = fixture.openCatalog()) {
+            Catalog oldCatalog = spy(fixture.catalog);
+            setField(fixture.service, "catalog", oldCatalog);
+            fixture.contender.startForTest();
+            setField(fixture.contender, "catalog", dropCatalog);
+
+            CountDownLatch rawWriteEntered = new CountDownLatch(1);
+            CountDownLatch releaseRawWrite = new CountDownLatch(1);
+            Path path = new Path(fixture.table.location(), "interrupted-native-output");
+            FileIO guarded = fixture.table.fileIO();
+            FileIO raw = (FileIO) field(guarded, "delegate").get(guarded);
+            PositionOutputStream rawOutput = spy(raw.newOutputStream(path, false));
+            doAnswer(invocation -> {
+                rawWriteEntered.countDown();
+                if (!releaseRawWrite.await(10, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Test did not release the native asynchronous output");
+                }
+                return invocation.callRealMethod();
+            }).when(rawOutput).write(any(byte[].class), anyInt(), anyInt());
+            FileIO intercepted = spy(raw);
+            doReturn(rawOutput).when(intercepted).newOutputStream(path, false);
+            setField(guarded, "delegate", intercepted);
+
+            AtomicReference<AsyncPositionOutputStream> nativeOutput = new AtomicReference<>();
+            AtomicReference<Throwable> abortFailure = new AtomicReference<>();
+            fixture.compaction.compactionExecutor().submit(new CompactTask(null) {
+                @Override
+                protected CompactResult doCompact() throws Exception {
+                    AsyncPositionOutputStream output = new AsyncPositionOutputStream(
+                            guarded.newOutputStream(path, false));
+                    nativeOutput.set(output);
+                    output.write(new byte[AsyncPositionOutputStream.BUFFER_SIZE + 1]);
+                    try {
+                        new CountDownLatch(1).await();
+                    } catch (InterruptedException cancellation) {
+                        // The native producer's abort runs with the interrupt flag set.
+                        Thread.currentThread().interrupt();
+                        try {
+                            output.close();
+                        } catch (RuntimeException failure) {
+                            abortFailure.set(failure);
+                            throw failure;
+                        }
+                    }
+                    return new CompactResult();
+                }
+            });
+            try {
+                assertTrue(rawWriteEntered.await(5, TimeUnit.SECONDS));
+                fixture.startClose();
+                awaitCondition(fixture.context::compactionTerminated);
+                assertInstanceOf(InterruptedException.class, abortFailure.get().getCause());
+                awaitCondition(() -> tryRegisterOwner(fixture.contender, fixture.table));
+
+                assertThrows(PaimonJvmTableRegistry.DropDeferredException.class,
+                        () -> fixture.contender.dropTable(TABLE_NAME));
+                assertNotNull(dropCatalog.getTable(IDENTIFIER));
+                verify(rawOutput, never()).close();
+                verify(oldCatalog, never()).close();
+
+                releaseRawWrite.countDown();
+                fixture.awaitClose();
+                verify(rawOutput, times(1)).close();
+                assertFalse(Files.exists(Paths.get(path.toUri())));
+                verify(oldCatalog, times(1)).close();
+
+                fixture.contender.dropTable(TABLE_NAME);
+                assertThrows(Catalog.TableNotExistException.class, () -> dropCatalog.getTable(IDENTIFIER));
+            } finally {
+                releaseRawWrite.countDown();
+                AsyncPositionOutputStream async = nativeOutput.get();
+                if (async != null) {
+                    // Retire a native polling task in the fixture even after an assertion failure.
+                    ((Future<?>) field(async, "future").get(async)).cancel(true);
+                }
+            }
+        }
+    }
+
+    @Test
+    void untrackedCrossSchemeOutputKeepsDropFenceAfterTheWriteOwnerIsReleased() throws Exception {
+        try (Fixture fixture = new Fixture(false, false);
+                Catalog dropCatalog = fixture.openCatalog()) {
+            Catalog oldCatalog = spy(fixture.catalog);
+            setField(fixture.service, "catalog", oldCatalog);
+            fixture.contender.startForTest();
+            setField(fixture.contender, "catalog", dropCatalog);
+
+            FileIO guarded = fixture.table.fileIO();
+            FileIO raw = (FileIO) field(guarded, "delegate").get(guarded);
+            Path external = new Path("s3a://external-bucket/foreign-output");
+            FileIO intercepted = spy(raw);
+            PositionOutputStream rawOutput = mock(PositionOutputStream.class);
+            doReturn(rawOutput).when(intercepted).newOutputStream(external, false);
+            setField(guarded, "delegate", intercepted);
+
+            String hash = (String) ((Map<?, ?>) field(fixture.service, "physicalTableByLogicalTable")
+                    .get(fixture.service)).get(TABLE_KEY);
+            String generation = (String) ((Map<?, ?>) field(fixture.service, "tableOwnerTokens")
+                    .get(fixture.service)).get(TABLE_KEY);
+            PaimonStopController controller = (PaimonStopController) field(fixture.service, "stopController")
+                    .get(fixture.service);
+            try {
+                fixture.compaction.compactionExecutor().submit(new CompactTask(null) {
+                    @Override
+                    protected CompactResult doCompact() throws Exception {
+                        try (PositionOutputStream output = guarded.newOutputStream(external, false)) {
+                            output.write(1);
+                        }
+                        return new CompactResult();
+                    }
+                }).get(5, TimeUnit.SECONDS);
+                verify(rawOutput).close();
+
+                fixture.startClose();
+                fixture.awaitClose();
+                assertTrue(fixture.context.cleanupComplete());
+                assertFalse(fixture.context.tableOutputQuiescent());
+                assertDoesNotThrow(() -> registerOwner(fixture.contender, fixture.table));
+                assertThrows(PaimonJvmTableRegistry.DropDeferredException.class,
+                        () -> fixture.contender.dropTable(TABLE_NAME));
+                assertNotNull(dropCatalog.getTable(IDENTIFIER));
+                verify(oldCatalog, never()).close();
+            } finally {
+                // Remove only this deliberately unprovable fixture's persistent ownership record.
+                PaimonJvmTableRegistry.allowDrop(hash, generation);
+                PaimonStopResources.releaseRetained(controller);
+            }
+        }
+    }
+
+    private static Field field(Object target, String name) throws ReflectiveOperationException {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private static void setField(Object target, String name, Object value) throws ReflectiveOperationException {
+        field(target, name).set(target, value);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = CoreOptions.ChangelogProducer.class, names = {"LOOKUP", "FULL_COMPACTION"})
+    void pausePreservesBatchSnapshotAndNativeCompactionRecoversChangelog(
+            CoreOptions.ChangelogProducer producer) throws Exception {
+        try (Fixture fixture = new Fixture(false, false, producer)) {
+            FileStoreTable table = fixture.table;
+            StreamWriteBuilder maintenance = table.newStreamWriteBuilder().withCommitUser("external-maintenance");
+            try (IOManager io = IOManager.create(Files.createDirectory(tempDir.resolve("baseline-io")).toString());
+                    StreamTableWrite writer = maintenance.newWrite();
+                    StreamTableCommit committer = maintenance.newCommit()) {
+                writer.withIOManager(io);
+                writer.write(GenericRow.of(2, BinaryString.fromString("old-update")));
+                writer.write(GenericRow.of(3, BinaryString.fromString("old-delete")));
+                committer.commit(0, writer.prepareCommit(true, 0));
+                writer.compact(BinaryRow.EMPTY_ROW, 0, true);
+                committer.commit(1, writer.prepareCommit(true, 1));
+            }
+            ReadBuilder streamRead = table.copy(Collections.singletonMap("scan.mode", "latest")).newReadBuilder();
+            StreamTableScan stream = streamRead.newStreamScan();
+            assertTrue(stream.plan().splits().isEmpty());
+
+            fixture.context.write(GenericRow.of(1, BinaryString.fromString("v0")));
+            fixture.context.commit();
+            fixture.context.write(GenericRow.of(1, BinaryString.fromString("v1")));
+            fixture.context.commit();
+            fixture.context.write(GenericRow.of(1, BinaryString.fromString("v2")));
+            fixture.context.write(GenericRow.of(2, BinaryString.fromString("new-update")));
+            fixture.context.write(GenericRow.ofKind(RowKind.DELETE, 3, BinaryString.fromString("old-delete")));
+            fixture.context.commit();
+            long businessSnapshot = latestSnapshot(table).id();
+            fixture.rawWriter.compact(BinaryRow.EMPTY_ROW, 0, true);
+            assertTrue(fixture.context.hasSubmittedCompaction());
+
+            fixture.startClose();
+            fixture.awaitClose();
+            awaitCondition(() -> fixture.hasStopEvent("pendingChangelogTables=[" + TABLE_KEY + "]"));
+            assertEquals(businessSnapshot, latestSnapshot(table).id());
+            ReadBuilder batchRead = table.newReadBuilder();
+            assertEquals(Arrays.asList("INSERT:1:v2", "INSERT:2:new-update"),
+                    read(batchRead, batchRead.newScan().plan()));
+            assertTrue(stream.plan().splits().isEmpty());
+
+            assertDoesNotThrow(() -> registerOwner(fixture.contender, table));
+            // 模拟恢复后的外部维护：由 Paimon 1.3.2 按表模式生产流读变更。
+            try (IOManager io = IOManager.create(Files.createDirectory(tempDir.resolve("recovery-io")).toString());
+                    StreamTableWrite writer = maintenance.newWrite();
+                    StreamTableCommit committer = maintenance.newCommit()) {
+                writer.withIOManager(io);
+                writer.compact(BinaryRow.EMPTY_ROW, 0, true);
+                committer.commit(2, writer.prepareCommit(true, 2));
+            }
+            assertEquals(Arrays.asList(
+                            "DELETE:3:old-delete", "INSERT:1:v2",
+                            "UPDATE_AFTER:2:new-update", "UPDATE_BEFORE:2:old-update"),
+                    read(streamRead, stream.plan()));
+            assertTrue(stream.plan().splits().isEmpty());
+            assertEquals(0, fixture.offsetCallbacks.get());
+        }
+    }
+
+    private static List<String> read(ReadBuilder read, TableScan.Plan plan) throws IOException {
+        List<String> rows = new ArrayList<>();
+        read.newRead().createReader(plan.splits())
+                .forEachRemaining(row -> rows.add(row.getRowKind().name() + ":"
+                        + row.getInt(0) + ":" + row.getString(1)));
+        Collections.sort(rows);
+        return rows;
+    }
+
+    private static void awaitCondition(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertTrue(condition.getAsBoolean());
     }
 
     @Test
@@ -151,11 +369,8 @@ class PaimonServiceSyncStopIntegrationTest {
             fixture.seedAndStartRealCompaction();
             long businessSnapshot = latestSnapshot(fixture.table).id();
             fixture.startClose();
-            assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS),
-                    "日志组件 RuntimeException 不得让关闭操作停在未发布的状态");
-            joinAndAssertStopped(fixture.closer);
-            assertNull(fixture.closeFailure.get(), "INFO 错误不能替代真实提交或资源关闭结果");
-            assertTrue(fixture.infoFailures.get() > 0, "必须真正注入 INFO 日志异常");
+            fixture.awaitClose();
+            awaitCondition(() -> fixture.infoFailures.get() > 0);
             assertCompletedSnapshotAndCleanup(fixture, businessSnapshot);
             assertDoesNotThrow(fixture.service::close);
             assertDoesNotThrow(() -> registerOwner(fixture.contender, fixture.table));
@@ -166,25 +381,11 @@ class PaimonServiceSyncStopIntegrationTest {
             throws Exception {
         assertTrue(fixture.compaction.compactionExecutor().isTerminated(),
                 "Service 返回前必须取得真实 executor termination");
-        Snapshot finalSnapshot = latestSnapshot(fixture.table);
-        // Paimon 1.3.2 StreamWriteBuilderImpl.newCommit 使用 ignoreEmptyCommit(false)：
-        // 仅 Compaction 的一次 commit 原生生成空 APPEND，再生成 COMPACT，identifier 相同。
-        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/StreamWriteBuilderImpl.java#L76
-        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L323-L405
-        assertEquals(businessSnapshot + 2L, finalSnapshot.id());
-        Snapshot emptyAppend = fixture.table.snapshotManager().snapshot(businessSnapshot + 1L);
-        assertEquals(Snapshot.CommitKind.APPEND, emptyAppend.commitKind());
-        assertEquals(3L, emptyAppend.commitIdentifier());
-        assertEquals(emptyAppend.commitIdentifier(), finalSnapshot.commitIdentifier());
-        assertEquals(emptyAppend.commitUser(), finalSnapshot.commitUser());
-        assertTrue(fixture.table.manifestListReader().read(emptyAppend.deltaManifestList()).isEmpty(),
-                "最终 APPEND 不能携带任何新业务 data delta");
-        assertEquals(Long.valueOf(0L), emptyAppend.deltaRecordCount());
-        assertEquals(Snapshot.CommitKind.COMPACT, finalSnapshot.commitKind());
-        assertEquals(1, activeFiles(fixture.table));
+        assertEquals(businessSnapshot, latestSnapshot(fixture.table).id());
+        assertEquals(3, activeFiles(fixture.table));
         assertEquals(1, fixture.io.closeCount.get());
-        assertEquals(4L, fixture.savedIdentifier.get(), "最终 envelope 只推进原生 commit identifier");
-        assertEquals(0, fixture.offsetCallbacks.get(), "纯 Compaction 最终提交不得产生 PDK offset callback");
+        assertEquals(3L, fixture.savedIdentifier.get());
+        assertEquals(0, fixture.offsetCallbacks.get());
         for (String spillDirectory : fixture.spillDirectories) {
             File directory = new File(spillDirectory);
             assertFalse(directory.exists(), "结束后 Spill 目录必须删除：" + directory);
@@ -207,8 +408,8 @@ class PaimonServiceSyncStopIntegrationTest {
         return SpillTestSupport.ownerLockFile(directory);
     }
 
-    private static long normalExitCount(List<InfoEvent> events) {
-        return events.stream().filter(event -> event.message.contains("正常退出")).count();
+    private static long normalExitCount(List<String> events) {
+        return events.stream().filter(event -> event.contains("正常退出")).count();
     }
 
     private static int activeFiles(FileStoreTable table) throws Exception {
@@ -279,6 +480,18 @@ class PaimonServiceSyncStopIntegrationTest {
         }
     }
 
+    private static boolean tryRegisterOwner(PaimonService contender, FileStoreTable table) {
+        try {
+            registerOwner(contender, table);
+            return true;
+        } catch (InvocationTargetException busy) {
+            assertInstanceOf(IllegalStateException.class, busy.getCause());
+            return false;
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
     private static void assertSecondOwnerRejected(PaimonService contender, FileStoreTable table) {
         InvocationTargetException rejected = assertThrows(
                 InvocationTargetException.class, () -> registerOwner(contender, table));
@@ -328,21 +541,12 @@ class PaimonServiceSyncStopIntegrationTest {
         return message;
     }
 
-    private static final class InfoEvent {
-        final long atNanos = System.nanoTime();
-        final String message;
-
-        InfoEvent(String message) { this.message = message; }
-
-        @Override
-        public String toString() { return message; }
-    }
-
     private final class Fixture implements AutoCloseable {
-        final List<InfoEvent> infos = new CopyOnWriteArrayList<>();
+        final List<String> infos = new CopyOnWriteArrayList<>();
         final AtomicInteger infoFailures = new AtomicInteger();
         final AtomicInteger offsetCallbacks = new AtomicInteger();
-        final java.util.concurrent.atomic.AtomicLong savedIdentifier = new java.util.concurrent.atomic.AtomicLong(-1L);
+        final AtomicLong savedIdentifier = new AtomicLong(-1L);
+        final AtomicLong stopClock = new AtomicLong(System.nanoTime());
         final AtomicReference<Throwable> closeFailure = new AtomicReference<>();
         final CountDownLatch closeReturned = new CountDownLatch(1);
         Catalog catalog;
@@ -358,12 +562,22 @@ class PaimonServiceSyncStopIntegrationTest {
         Thread closer;
 
         Fixture(boolean blockSpill, boolean throwInfo) throws Exception {
+            this(blockSpill, throwInfo, CoreOptions.ChangelogProducer.NONE);
+        }
+
+        Fixture(boolean blockSpill, boolean throwInfo, CoreOptions.ChangelogProducer producer) throws Exception {
             try {
                 String ioTmpDir = Files.createDirectory(tempDir.resolve("io")).toString();
-                catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tempDir.toUri())));
+                catalog = openCatalog();
                 catalog.createDatabase("default", true);
                 Map<String, String> options = new HashMap<>();
                 options.put("bucket", "1");
+                options.put(CoreOptions.CHANGELOG_PRODUCER.key(), producer.toString());
+                if (producer == CoreOptions.ChangelogProducer.LOOKUP) {
+                    // Leave the recent level-0 commits for the explicit compaction in this scenario.
+                    options.put(CoreOptions.LOOKUP_COMPACT.key(), "gentle");
+                    options.put(CoreOptions.LOOKUP_WAIT.key(), "false");
+                }
                 options.put("num-levels", "2");
                 options.put("num-sorted-run.compaction-trigger", "100");
                 options.put("sort-spill-threshold", "2");
@@ -379,7 +593,7 @@ class PaimonServiceSyncStopIntegrationTest {
                 table = (FileStoreTable) catalog.getTable(IDENTIFIER);
                 Log log = mock(Log.class, invocation -> {
                     if ("info".equals(invocation.getMethod().getName())) {
-                        infos.add(new InfoEvent(renderedMessage(invocation.getArguments())));
+                        infos.add(renderedMessage(invocation.getArguments()));
                         if (throwInfo) {
                             infoFailures.incrementAndGet();
                             throw new IllegalStateException("S13 INFO 日志组件故障");
@@ -387,7 +601,8 @@ class PaimonServiceSyncStopIntegrationTest {
                     }
                     return RETURNS_DEFAULTS.answer(invocation);
                 });
-                service = new PaimonService(config(), log, System::currentTimeMillis, () -> { });
+                service = new PaimonService(config(), log, System::currentTimeMillis, () -> { },
+                        PaimonAsyncCommitScheduler::newDaemonExecutor, stopClock::get);
                 service.setFlushOffsetCallback(ignored -> offsetCallbacks.incrementAndGet());
                 service.startForTest();
                 contender = new PaimonService(config(), mock(Log.class), System::currentTimeMillis, () -> { });
@@ -410,6 +625,11 @@ class PaimonServiceSyncStopIntegrationTest {
                         commitAdapter(rawCommitter), io, spillDirectories,
                         0L, savedIdentifier::set, compaction,
                         PaimonNativeWriteAccess.of(rawWriter));
+                Method track = PaimonTableWriteContext.class.getDeclaredMethod(
+                        "trackOutputs", PaimonGuardedFileIO.Outputs.class);
+                track.setAccessible(true);
+                assertInstanceOf(PaimonGuardedFileIO.class, table.fileIO());
+                track.invoke(context, new PaimonGuardedFileIO.Outputs(table.location(), true));
                 registerOwner(service, table);
                 contexts(service).put(TABLE_KEY, context);
             } catch (Exception failure) {
@@ -420,6 +640,13 @@ class PaimonServiceSyncStopIntegrationTest {
                 }
                 throw failure;
             }
+        }
+
+        Catalog openCatalog() {
+            Options catalogOptions = new Options();
+            catalogOptions.set("warehouse", tempDir.toUri().toString());
+            return CatalogFactory.createCatalog(PaimonGuardedFileIO.wrapCatalog(
+                    catalogOptions, new org.apache.hadoop.conf.Configuration(false)));
         }
 
         void seedAndStartRealCompaction() throws Exception {
@@ -450,6 +677,16 @@ class PaimonServiceSyncStopIntegrationTest {
             }, "S03-real-spill-service-close");
             closer.setDaemon(true);
             closer.start();
+        }
+
+        void awaitClose() throws Exception {
+            assertTrue(closeReturned.await(5, TimeUnit.SECONDS));
+            joinAndAssertStopped(closer);
+            assertNull(closeFailure.get());
+        }
+
+        boolean hasStopEvent(String event) {
+            return infos.stream().anyMatch(info -> info.contains(event));
         }
 
         @Override

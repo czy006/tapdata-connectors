@@ -78,7 +78,6 @@ class PaimonServiceDdlCompactionFailureTest {
             assertSame(nativeFailure, assertThrows(ExecutionException.class, () -> service.dropTable("t")));
             assertSame(root, nativeFailure.getCause().getCause());
             verify(catalog, never()).dropTable(Identifier.create("default", "t"), true);
-            verify(strategy, never()).prepareFinalCommit(anyLong());
             verify(bucket).sync();
             assertTrue(context.cleanupComplete());
             assertTrue(((Map<?, ?>) field("physicalTableByLogicalTable").get(service)).isEmpty());

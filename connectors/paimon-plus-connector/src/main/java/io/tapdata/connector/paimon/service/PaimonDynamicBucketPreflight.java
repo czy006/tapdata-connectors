@@ -93,17 +93,17 @@ public final class PaimonDynamicBucketPreflight {
             ioManager = built.ioManager();
             spillDirs = built.spillDirs();
             FileStoreTable validationTable = withoutIndexTtl(table);
-            checker = scope.create("allocate preflight index", () -> new GlobalIndexAssigner(validationTable));
+            checker = scope.allocateForRollback("allocate preflight index", () -> new GlobalIndexAssigner(validationTable));
             // 与写入策略共享约束视图；原始 IOManager 仍由本方法在 checker 关闭后释放。
             // Paimon 1.3.2 GlobalIndexAssigner.open: https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L136
             GlobalIndexAssigner activeChecker = checker;
             IOManager confined = PaimonSpillDirCleaner.withConfinedTempDirs(ioManager, spillDirs);
             scope.run("open preflight index", () -> activeChecker.open(
                     0L, confined, 1, 0, (row, bucket) -> { }));
-            try (RecordReader<InternalRow> reader =
-                         new PaimonGuardedReader<>(scope.create("allocate preflight reader",
-                                () -> new IndexBootstrap(validationTable).bootstrap(1, 0)),
-                                scope, false)) {
+            RecordReader<InternalRow> reader =
+                    new PaimonGuardedReader<>(scope.allocateForRollback("allocate preflight reader",
+                            () -> new IndexBootstrap(validationTable).bootstrap(1, 0)), scope, false);
+            try (AutoCloseable closeReader = () -> scope.teardown(reader::close)) {
                 RecordReader.RecordIterator<InternalRow> batch;
                 while ((batch = reader.readBatch()) != null) {
                     try {
@@ -113,7 +113,7 @@ public final class PaimonDynamicBucketPreflight {
                             scope.run("preflight bootstrap key", () -> activeChecker.bootstrapKey(key));
                         }
                     } finally {
-                        batch.releaseBatch();
+                        scope.teardown(batch::releaseBatch);
                     }
                 }
             }
@@ -135,13 +135,13 @@ public final class PaimonDynamicBucketPreflight {
             // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L276
             Throwable checkerFailure = close(checker, scope);
             failure = appendFailure(failure, checkerFailure);
-            if (checkerFailure == null) {
+            if (checkerFailure == null && !scope.hasRetainedFailure()) {
                 Throwable ioFailure = close(ioManager, scope);
                 failure = appendFailure(failure, ioFailure);
                 cleanupComplete = ioFailure == null;
                 try {
-                    scope.check("release preflight spill owners");
-                    PaimonSpillDirCleaner.ReleaseResult release = PaimonSpillDirCleaner.releaseAfterClose(spillDirs, cleanupComplete, scope.controller());
+                    PaimonSpillDirCleaner.ReleaseResult release =
+                            PaimonSpillDirCleaner.releaseAfterClose(spillDirs, cleanupComplete);
                     cleanupComplete &= release.complete();
                     failure = appendFailure(failure, release.failure());
                 } catch (Exception | Error releaseFailure) {
@@ -172,7 +172,7 @@ public final class PaimonDynamicBucketPreflight {
 
     private static Throwable close(AutoCloseable closeable, PaimonStopResources.Scope scope) {
         if (closeable == null) { return null; }
-        try { scope.run("close preflight resource", closeable::close); return null; }
+        try { scope.teardown(closeable::close); return null; }
         catch (Exception | Error failure) { return failure; }
     }
 

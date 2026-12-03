@@ -1,6 +1,9 @@
 package io.tapdata.connector.paimon.util;
 
+import io.tapdata.connector.paimon.service.PaimonStopController;
+import io.tapdata.connector.paimon.service.PaimonStopResources;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -10,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -66,8 +70,41 @@ class PaimonSpillDirCleanerTest {
         }
         assertEquals(0, closes.get(), "构造后的登记失败只保留，不关闭 IOManager");
         assertTrue(scope.controller().isRetained());
+        assertTrue(scope.hasRetainedFailure());
         Path lockFile = onlyLockFileUnder(root);
         assertFalse(SpillProbeProcess.otherProcessAcquires(lockFile), "保留的租约必须继续持有 OS 锁");
+    }
+
+    @Test
+    void ioManagerReturningAfterStopIsClosedOnlyWithProvenSpillOwnership() throws Exception {
+        Path root = tempDir.resolve("late-spill");
+        AtomicInteger closes = new AtomicInteger();
+        AtomicReference<Path> lock = new AtomicReference<>();
+        PaimonStopResources.Scope scope = PaimonStopResources.Scope.standalone("late-spill");
+        IllegalStateException stopped = new IllegalStateException("STOP deadline passed");
+
+        try (org.mockito.MockedStatic<IOManager> factory = org.mockito.Mockito.mockStatic(IOManager.class)) {
+            factory.when(() -> IOManager.create(org.mockito.ArgumentMatchers.any(String[].class)))
+                    .thenAnswer(call -> {
+                        IOManager manager = new IOManagerImpl(call.getArgument(0, String[].class)) {
+                            @Override
+                            public void close() throws Exception {
+                                closes.incrementAndGet();
+                                super.close();
+                            }
+                        };
+                        lock.set(onlyLockFileUnder(root));
+                        scope.controller().retain(stopped, scope);
+                        return manager;
+                    });
+            PaimonStopController.FrozenException failure = assertThrows(PaimonStopController.FrozenException.class,
+                    () -> PaimonSpillDirCleaner.resolveAndCreateIOManager(root.toString(), "default.t", scope));
+            org.junit.jupiter.api.Assertions.assertSame(stopped, failure.getCause());
+        }
+
+        assertEquals(1, closes.get(), "A late manager with proven directories must close");
+        assertFalse(Files.exists(lock.get()), "The closed manager's Spill lease must retire");
+        assertFalse(scope.hasRetainedFailure(), "A successful local rollback must not retain a write owner");
     }
 
     @Test

@@ -25,6 +25,22 @@ public final class PaimonNativeCommitterClose implements AutoCloseable {
                 "Paimon maintenance executor");
     }
 
+    public void stopMaintenance() { executor.shutdown(); }
+
+    public boolean maintenanceTerminated() { return executor.isTerminated(); }
+
+    public synchronized void closeAfterMaintenance() throws Exception {
+        if (!executor.isTerminated()) {
+            throw new IllegalStateException("Paimon maintenance is still active");
+        }
+        if (!attempted) {
+            attempted = true;
+            try { delegate.close(); }
+            catch (Exception | Error caught) { failure = caught; }
+        }
+        rethrowFailure();
+    }
+
     @Override
     public synchronized void close() throws Exception {
         if (!attempted) {
@@ -47,7 +63,10 @@ public final class PaimonNativeCommitterClose implements AutoCloseable {
                 if (caught instanceof InterruptedException) { Thread.currentThread().interrupt(); }
             }
         }
-        // 首次失败永久保留，重复 close 不重试原生操作，也不能伪造成功。
+        rethrowFailure();
+    }
+
+    private void rethrowFailure() throws Exception {
         if (failure instanceof Error) { throw (Error) failure; }
         if (failure != null) { throw (Exception) failure; }
     }

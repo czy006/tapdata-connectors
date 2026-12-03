@@ -2,6 +2,7 @@ package io.tapdata.connector.paimon.config;
 
 import io.tapdata.common.CommonDbConfig;
 import io.tapdata.connector.paimon.util.PaimonSpillDirCleaner;
+import io.tapdata.entity.utils.DataMap;
 import io.tapdata.kit.EmptyKit;
 import org.apache.paimon.table.BucketMode;
 
@@ -110,55 +111,62 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     public void setQueryAllowFullScan(Boolean value) { queryAllowFullScan = value; }
 
     // Service 停止预算；不是 Paimon 内核参数。超时不能作为删除 Spill 的证据。
-    private Integer stopTimeoutSeconds = 180;
-    private Integer finalCompactionTimeoutSeconds = 120;
-    private Integer compactionCancelGraceSeconds = 30;
-    public Integer getStopTimeoutSeconds() { return stopTimeoutSeconds == null ? 180 : stopTimeoutSeconds; }
+    public static final int DEFAULT_STOP_TIMEOUT_SECONDS = 60;
+    private Integer stopTimeoutSeconds = DEFAULT_STOP_TIMEOUT_SECONDS;
+    public Integer getStopTimeoutSeconds() { return stopTimeoutSeconds == null ? DEFAULT_STOP_TIMEOUT_SECONDS : stopTimeoutSeconds; }
     public void setStopTimeoutSeconds(Integer value) { stopTimeoutSeconds = value; }
-    public Integer getFinalCompactionTimeoutSeconds() { return finalCompactionTimeoutSeconds == null ? 120 : finalCompactionTimeoutSeconds; }
-    public void setFinalCompactionTimeoutSeconds(Integer value) { finalCompactionTimeoutSeconds = value; }
-    public Integer getCompactionCancelGraceSeconds() { return compactionCancelGraceSeconds == null ? 30 : compactionCancelGraceSeconds; }
-    public void setCompactionCancelGraceSeconds(Integer value) { compactionCancelGraceSeconds = value; }
+
+    @Override
+    public void setTableConfig(Map<String, DataMap> tableConfig) {
+        if (tableConfig != null && tableConfig.values().stream().anyMatch(PaimonConfig::hasLegacyStopBudgets)) {
+            Map<String, DataMap> normalized = new LinkedHashMap<>(tableConfig);
+            normalized.replaceAll((table, options) -> {
+                if (!hasLegacyStopBudgets(options)) { return options; }
+                DataMap copy = DataMap.create();
+                copy.putAll(options);
+                removeLegacyStopBudgets(copy);
+                return copy;
+            });
+            tableConfig = normalized;
+        }
+        super.setTableConfig(tableConfig);
+    }
+
+    private static boolean hasLegacyStopBudgets(Map<String, Object> options) {
+        return options != null && (options.containsKey("finalCompactionTimeoutSeconds")
+                || options.containsKey("compactionCancelGraceSeconds"));
+    }
+
+    private static void removeLegacyStopBudgets(Map<String, Object> options) {
+        options.remove("finalCompactionTimeoutSeconds");
+        options.remove("compactionCancelGraceSeconds");
+    }
 
     public void validateStopBudgets() {
-        if (getStopTimeoutSeconds() <= 0 || getFinalCompactionTimeoutSeconds() <= 0
-                || getCompactionCancelGraceSeconds() <= 0) {
-            throw new IllegalArgumentException("STOP budgets must be positive seconds");
+        if (getStopTimeoutSeconds() <= 0) {
+            throw new IllegalArgumentException("stopTimeoutSeconds must be positive");
         }
         if (getTableConfig() != null) {
             for (Map<String, Object> properties : getTableConfig().values()) {
                 if (properties == null) {
                     continue;
                 }
-                for (Map.Entry<String, Object> entry : properties.entrySet()) {
-                    String key = entry.getKey();
-                    if (("stopTimeoutSeconds".equals(key)
-                            || "finalCompactionTimeoutSeconds".equals(key)
-                            || "compactionCancelGraceSeconds".equals(key))
-                            && !matchesNodeStopBudget(key, entry.getValue())) {
-                        throw new IllegalArgumentException("STOP budgets do not support table overrides");
-                    }
+                Object value = properties.get("stopTimeoutSeconds");
+                if (properties.containsKey("stopTimeoutSeconds")
+                        && !matchesNodeStopBudget(value)) {
+                    throw new IllegalArgumentException("STOP budgets do not support table overrides");
                 }
             }
         }
     }
 
-    private boolean matchesNodeStopBudget(String key, Object tableValue) {
+    private boolean matchesNodeStopBudget(Object tableValue) {
         if (tableValue == null) {
             return false;
         }
-        int nodeValue;
-        if ("stopTimeoutSeconds".equals(key)) {
-            nodeValue = getStopTimeoutSeconds();
-        } else if ("finalCompactionTimeoutSeconds".equals(key)) {
-            nodeValue = getFinalCompactionTimeoutSeconds();
-        } else if ("compactionCancelGraceSeconds".equals(key)) {
-            nodeValue = getCompactionCancelGraceSeconds();
-        } else {
-            return false;
-        }
         try {
-            return new java.math.BigDecimal(tableValue.toString()).intValueExact() == nodeValue;
+            return new java.math.BigDecimal(tableValue.toString()).intValueExact()
+                    == getStopTimeoutSeconds();
         } catch (NumberFormatException | ArithmeticException invalid) {
             return false;
         }
@@ -568,9 +576,10 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     @Override
     public PaimonConfig load(Map<String, Object> map) {
         Map<String, Object> normalized = new java.util.HashMap<>(map);
-        for (String key : java.util.Arrays.asList("stopTimeoutSeconds", "finalCompactionTimeoutSeconds", "compactionCancelGraceSeconds")) {
-            Object raw = normalized.get(key);
-            if (raw == null) { continue; }
+        removeLegacyStopBudgets(normalized);
+        String key = "stopTimeoutSeconds";
+        Object raw = normalized.get(key);
+        if (raw != null) {
             try {
                 int seconds = new java.math.BigDecimal(raw.toString()).intValueExact();
                 if (seconds <= 0) { throw new ArithmeticException("non-positive"); }
@@ -580,6 +589,7 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
             }
         }
         PaimonConfig loaded = (PaimonConfig) super.load(normalized);
+        loaded.setTableConfig(loaded.getTableConfig());
         loaded.validateExpireMode();
         loaded.validateStopBudgets();
         return loaded;

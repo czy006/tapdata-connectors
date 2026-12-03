@@ -1,6 +1,9 @@
 package io.tapdata.connector.paimon.write.bucket;
+
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContract;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContractTestFactory;
+import io.tapdata.connector.paimon.service.PaimonStopController;
+import io.tapdata.connector.paimon.service.PaimonStopResources;
 
 import io.tapdata.connector.paimon.exception.PaimonFatalWriteException;
 
@@ -29,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -131,6 +135,60 @@ class KeyDynamicBucketWriterStrategyTest {
         assertEquals(1, openFailure.getSuppressed().length);
         assertSame(closeFailure, openFailure.getSuppressed()[0]);
         verify(fixture.runtime, never()).createIndexBootstrapReader(fixture.table);
+    }
+
+    @Test
+    void assignerReturningAfterStopMustCloseWithoutOpening() throws Exception {
+        Fixture fixture = new Fixture();
+        when(fixture.runtime.createGlobalIndexAssigner(fixture.table)).thenAnswer(invocation -> {
+            fixture.stopScope.controller().complete(null);
+            return fixture.assigner;
+        });
+
+        assertThrows(PaimonStopController.FrozenException.class, fixture::create);
+
+        verify(fixture.assigner).close();
+        verify(fixture.assigner, never()).open(eq(0L), any(), eq(1), eq(0), any());
+        verify(fixture.runtime, never()).createIndexBootstrapReader(fixture.table);
+        assertFalse(fixture.stopScope.hasRetainedFailure());
+    }
+
+    @Test
+    void bootstrapReaderReturningAfterStopMustCloseWithoutReading() throws Exception {
+        Fixture fixture = new Fixture();
+        when(fixture.runtime.createIndexBootstrapReader(fixture.table)).thenAnswer(invocation -> {
+            fixture.stopScope.controller().complete(null);
+            return fixture.reader;
+        });
+
+        assertThrows(PaimonStopController.FrozenException.class, fixture::create);
+
+        InOrder order = inOrder(fixture.reader, fixture.assigner);
+        order.verify(fixture.reader).close();
+        order.verify(fixture.assigner).close();
+        verify(fixture.reader, never()).readBatch();
+        assertFalse(fixture.stopScope.hasRetainedFailure());
+    }
+
+    @Test
+    void stopDuringBootstrapMustReleaseBatchReaderAndAssignerWithoutFurtherBootstrap() throws Exception {
+        Fixture fixture = new Fixture();
+        RecordReader.RecordIterator<InternalRow> batch = mock(RecordReader.RecordIterator.class);
+        when(fixture.reader.readBatch()).thenReturn(batch);
+        when(batch.next()).thenAnswer(invocation -> {
+            fixture.stopScope.controller().complete(null);
+            return GenericRow.of(1);
+        });
+
+        assertThrows(PaimonStopController.FrozenException.class, fixture::create);
+
+        InOrder order = inOrder(batch, fixture.reader, fixture.assigner);
+        order.verify(batch).releaseBatch();
+        order.verify(fixture.reader).close();
+        order.verify(fixture.assigner).close();
+        verify(fixture.assigner, never()).bootstrapKey(any());
+        verify(fixture.assigner, never()).endBoostrap(false);
+        assertFalse(fixture.stopScope.hasRetainedFailure());
     }
 
     @Test
@@ -317,6 +375,8 @@ class KeyDynamicBucketWriterStrategyTest {
         private final RecordReader<InternalRow> reader = mock(RecordReader.class);
         private final SnapshotManager snapshotManager = mock(SnapshotManager.class);
         private final RowType rowType = mock(RowType.class);
+        private final PaimonStopResources.Scope stopScope =
+                PaimonStopResources.Scope.standalone("key dynamic test");
         private BiConsumer<InternalRow, Integer> collector;
 
         private Fixture() throws Exception {
@@ -351,7 +411,8 @@ class KeyDynamicBucketWriterStrategyTest {
                             writer,
                             "user",
                             ioManager,
-                            contract),
+                            contract,
+                            stopScope),
                     runtime);
         }
 

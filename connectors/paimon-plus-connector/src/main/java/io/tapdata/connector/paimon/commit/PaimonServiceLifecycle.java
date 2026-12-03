@@ -1,5 +1,7 @@
 package io.tapdata.connector.paimon.commit;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -22,6 +24,8 @@ public final class PaimonServiceLifecycle {
     private Throwable firstFailure;
     private Throwable terminalOutcome;
     private int activeIngress;
+    private int sharedIngress;
+    private final Map<String, Integer> tableIngress = new HashMap<>();
     private int activeConsumers;
 
     public synchronized State state() {
@@ -37,12 +41,22 @@ public final class PaimonServiceLifecycle {
     }
 
     public synchronized Ingress enter(String operation) throws Exception {
+        return enter(operation, null);
+    }
+
+    public synchronized Ingress enter(String operation, String table) throws Exception {
         if (state == State.RUNNING) {
             activeIngress++;
-            return new Ingress(this);
+            if (table == null) { sharedIngress++; }
+            else { tableIngress.merge(table, 1, Integer::sum); }
+            return new Ingress(this, table);
         }
         throwRejected(operation);
         throw new AssertionError("unreachable");
+    }
+
+    public synchronized boolean isTableQuiescent(String table) {
+        return sharedIngress == 0 && !tableIngress.containsKey(table);
     }
 
     public synchronized boolean beginStopping() {
@@ -110,6 +124,10 @@ public final class PaimonServiceLifecycle {
         }
     }
 
+    public synchronized void awaitQuiescence(long timeoutMillis) throws InterruptedException {
+        if (!isQuiescentLocked()) { wait(timeoutMillis); }
+    }
+
     public synchronized boolean isQuiescent() {
         return isQuiescentLocked();
     }
@@ -140,12 +158,14 @@ public final class PaimonServiceLifecycle {
         return activeIngress == 0 && activeConsumers == 0;
     }
 
-    private void releaseIngress() {
+    private void releaseIngress(String table) {
         synchronized (this) {
             if (activeIngress <= 0) {
                 throw new IllegalStateException("No active service ingress to release");
             }
             activeIngress--;
+            if (table == null) { sharedIngress--; }
+            else { tableIngress.computeIfPresent(table, (key, count) -> count == 1 ? null : count - 1); }
             if (isQuiescentLocked()) {
                 notifyAll();
             }
@@ -184,9 +204,11 @@ public final class PaimonServiceLifecycle {
 
     public static final class Ingress implements AutoCloseable {
         private PaimonServiceLifecycle owner;
+        private final String table;
 
-        private Ingress(PaimonServiceLifecycle owner) {
+        private Ingress(PaimonServiceLifecycle owner, String table) {
             this.owner = owner;
+            this.table = table;
         }
 
         @Override
@@ -194,7 +216,7 @@ public final class PaimonServiceLifecycle {
             PaimonServiceLifecycle current = owner;
             if (current != null) {
                 owner = null;
-                current.releaseIngress();
+                current.releaseIngress(table);
             }
         }
     }

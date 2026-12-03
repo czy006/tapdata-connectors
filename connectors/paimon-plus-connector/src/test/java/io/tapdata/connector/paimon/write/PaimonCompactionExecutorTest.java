@@ -19,14 +19,34 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PaimonCompactionExecutorTest {
     @Test
+    void tableCloseCancellationCannotAuthorizeTaskReplay() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("table-close");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                release.await();
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(executor.cancelForTableClose());
+            assertFalse(executor.cancelForStop());
+            ExecutionException cancellation = assertThrows(ExecutionException.class, running::get);
+            assertTrue(executor.isStopCancellation(cancellation));
+            assertFalse(executor.isTaskStopCancellation(cancellation));
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void dequeuedTaskNotYetInsideCallableMustStillBeCancelledAndActuallyExit() throws Exception {
         PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("dequeued");
         PaimonCompactionExecutor executor = (PaimonCompactionExecutor) lifecycle.compactionExecutor();
-        io.tapdata.connector.paimon.service.PaimonStopController control =
-                new io.tapdata.connector.paimon.service.PaimonStopController("dequeued", 20, 1, 30);
-        control.start();
-        io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt attempt =
-                control.beginFinal("table", 0, lifecycle);
+
         Field field = PaimonCompactionExecutor.class.getDeclaredField("delegate"); field.setAccessible(true);
         java.util.concurrent.ThreadPoolExecutor delegate = (java.util.concurrent.ThreadPoolExecutor) field.get(executor);
         CountDownLatch dequeued = new CountDownLatch(1), release = new CountDownLatch(1);
@@ -40,8 +60,8 @@ class PaimonCompactionExecutorTest {
         try {
             Future<CompactResult> future = executor.submit(task(() -> { callableEntered.set(true); return emptyResult(); }));
             assertTrue(dequeued.await(3, TimeUnit.SECONDS)); assertTrue(delegate.getQueue().isEmpty());
-            assertSame(attempt, control.pollCancellation()); attempt.requestCancellation();
-            assertTrue(lifecycle.isStopCancellation(assertThrows(ExecutionException.class, future::get), attempt));
+            assertTrue(lifecycle.cancelForStop());
+            assertTrue(lifecycle.isStopCancellation(assertThrows(ExecutionException.class, future::get)));
             assertFalse(executor.isTerminated()); assertEquals(1, executor.outstandingCount());
             release.countDown(); assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
             assertFalse(callableEntered.get()); assertEquals(0, executor.outstandingCount());
@@ -54,11 +74,7 @@ class PaimonCompactionExecutorTest {
         for (int iteration = 0; iteration < 50; iteration++) {
             PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("race-" + iteration);
             PaimonCompactionExecutor executor = (PaimonCompactionExecutor) lifecycle.compactionExecutor();
-            io.tapdata.connector.paimon.service.PaimonStopController control =
-                    new io.tapdata.connector.paimon.service.PaimonStopController("race", 20, 1, 30);
-            control.start();
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt attempt =
-                    control.beginFinal("table", iteration, lifecycle);
+
             CountDownLatch start = new CountDownLatch(1);
             AtomicReference<Future<CompactResult>> submitted = new AtomicReference<>();
             AtomicReference<Throwable> rejection = new AtomicReference<>();
@@ -69,7 +85,7 @@ class PaimonCompactionExecutorTest {
             });
             Thread canceller = new Thread(() -> {
                 awaitIgnoringInterrupt(start);
-                control.pollCancellation().requestCancellation();
+                lifecycle.cancelForStop();
             });
             submitter.setDaemon(true); canceller.setDaemon(true);
             try {
@@ -78,10 +94,10 @@ class PaimonCompactionExecutorTest {
                 assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
                 assertEquals(0, executor.outstandingCount());
                 if (submitted.get() != null) { assertTrue(submitted.get().isDone()); }
-                else { assertTrue(lifecycle.isStopCancellation(rejection.get(), attempt)); }
+                else { assertTrue(lifecycle.isStopCancellation(rejection.get())); }
                 assertDoesNotThrow(executor::audit);
                 assertTrue(lifecycle.isStopCancellation(assertThrows(RejectedExecutionException.class,
-                        () -> executor.submit(task(PaimonCompactionExecutorTest::emptyResult))), attempt));
+                        () -> executor.submit(task(PaimonCompactionExecutorTest::emptyResult)))));
             } finally { start.countDown(); executor.shutdown(); }
         }
     }
@@ -90,14 +106,12 @@ class PaimonCompactionExecutorTest {
     void authorizedCancellationMustNotHideLateErrorOrIndependentIOException() throws Exception {
         for (Throwable late : new Throwable[] {new AssertionError("late fatal"),
                 new IOException("independent object storage failure"),
+                new java.net.SocketTimeoutException("real network timeout"),
+                suppressedStorageFailure(),
                 new IOException("independent IO wrapping interruption", new InterruptedException("interrupt"))}) {
             PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("late-error");
             PaimonCompactionExecutor executor = (PaimonCompactionExecutor) lifecycle.compactionExecutor();
-            io.tapdata.connector.paimon.service.PaimonStopController control =
-                    new io.tapdata.connector.paimon.service.PaimonStopController("late", 20, 1, 30);
-            control.start();
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt attempt =
-                    control.beginFinal("table", 0, lifecycle);
+
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
             try {
                 Future<CompactResult> future = executor.submit(task(() -> {
@@ -106,11 +120,54 @@ class PaimonCompactionExecutorTest {
                     throw (Exception) late;
                 }));
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
-                assertSame(attempt, control.pollCancellation()); attempt.requestCancellation();
-                assertTrue(lifecycle.isStopCancellation(assertThrows(ExecutionException.class, future::get), attempt));
+                assertTrue(lifecycle.cancelForStop());
+                assertTrue(lifecycle.isStopCancellation(assertThrows(ExecutionException.class, future::get)));
                 release.countDown(); assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
                 assertSame(late, assertThrows(IllegalStateException.class, executor::audit).getCause());
             } finally { release.countDown(); executor.shutdown(); assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS)); }
+        }
+    }
+
+    private static Throwable suppressedStorageFailure() {
+        RuntimeException wrapped = new RuntimeException(new InterruptedException("stop"));
+        wrapped.addSuppressed(new IOException("storage flush failed"));
+        return wrapped;
+    }
+
+    @Test
+    void controlledCancellationAcceptsTheNativeAsyncOutputInterruptionWrapper() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("async-output");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                try {
+                    release.await();
+                    return emptyResult();
+                } catch (InterruptedException failure) {
+                    throw new RuntimeException(failure);
+                }
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(executor.cancelForStop());
+            ExecutionException token = assertThrows(ExecutionException.class, running::get);
+            assertTrue(executor.isStopCancellation(new RuntimeException(token)));
+            PaimonCompactionExecutor other = new PaimonCompactionExecutor("other-table");
+            try {
+                assertFalse(other.isStopCancellation(token));
+            } finally {
+                other.shutdown();
+            }
+            RuntimeException mixedFailure = new RuntimeException(token);
+            mixedFailure.addSuppressed(new IOException("storage flush failed"));
+            assertFalse(executor.isStopCancellation(mixedFailure));
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            assertDoesNotThrow(executor::audit);
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -118,12 +175,7 @@ class PaimonCompactionExecutorTest {
     void controlledCancellationMustUnwindNativeGetButStillWaitForPhysicalExit() throws Exception {
         PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("controlled");
         PaimonCompactionExecutor executor = (PaimonCompactionExecutor) lifecycle.compactionExecutor();
-        io.tapdata.connector.paimon.service.PaimonStopController stop =
-                new io.tapdata.connector.paimon.service.PaimonStopController("test", 1, 1, 2);
-        stop.start();
-        io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt attempt =
-                stop.beginFinal("table", 7, lifecycle);
-        lifecycle.beginFinal(attempt);
+
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         try {
             Future<CompactResult> running = executor.submit(task(() -> {
@@ -131,16 +183,15 @@ class PaimonCompactionExecutorTest {
             }));
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             Future<CompactResult> queued = executor.submit(task(PaimonCompactionExecutorTest::emptyResult));
-            assertSame(attempt, stop.pollCancellation());
-            attempt.requestCancellation();
+            assertTrue(lifecycle.cancelForStop());
             ExecutionException cancelled = assertThrows(ExecutionException.class, running::get);
-            assertTrue(lifecycle.isStopCancellation(cancelled, attempt));
+            assertTrue(lifecycle.isStopCancellation(cancelled));
             assertTrue(queued.isDone());
             assertFalse(executor.isTerminated());
             assertEquals(1, executor.outstandingCount());
             assertDoesNotThrow(executor::audit);
             assertTrue(lifecycle.isStopCancellation(
-                    assertThrows(ExecutionException.class, () -> queued.get(1, TimeUnit.SECONDS)), attempt));
+                    assertThrows(ExecutionException.class, () -> queued.get(1, TimeUnit.SECONDS))));
         } finally {
             release.countDown(); executor.shutdown();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -203,7 +254,7 @@ class PaimonCompactionExecutorTest {
             assertTrue(PaimonCompactionExecutor.isNativeCompactionFailure(failure));
             assertSame(cause, failure.getCause().getCause());
             assertFalse(PaimonCompactionExecutor.isNativeCompactionFailure(cause));
-            executor.auditAndSeal();
+            executor.audit();
         } finally {
             executor.shutdown();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -226,7 +277,7 @@ class PaimonCompactionExecutorTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             assertTrue(future.cancel(true));
             assertThrows(ExecutionException.class, future::get);
-            assertThrows(IllegalStateException.class, executor::auditAndSeal);
+            assertThrows(IllegalStateException.class, executor::audit);
             executor.shutdown();
             assertFalse(executor.awaitTermination(50, TimeUnit.MILLISECONDS));
             assertFalse(exited.get());
@@ -240,29 +291,6 @@ class PaimonCompactionExecutorTest {
     }
 
     @Test
-    void completedCancelMustBeHarmlessButSealedLiveCancelMustFailClosed() throws Exception {
-        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("seal");
-        CountDownLatch release = new CountDownLatch(1);
-        try {
-            Future<CompactResult> completed = executor.submit(task(PaimonCompactionExecutorTest::emptyResult));
-            completed.get();
-            assertFalse(completed.cancel(true));
-            Future<CompactResult> running = executor.submit(task(() -> {
-                release.await();
-                return emptyResult();
-            }));
-            executor.auditAndSeal();
-            assertFalse(running.cancel(true));
-            assertFalse(running.isCancelled());
-            assertThrows(IllegalStateException.class, executor::audit);
-        } finally {
-            release.countDown();
-            executor.shutdown();
-            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
     void fatalWrappedCauseAndUnknownTasksMustNeverQualifyAsOrdinaryCompactionFailure() throws Exception {
         PaimonCompactionExecutor executor = new PaimonCompactionExecutor("fatal");
         try {
@@ -271,7 +299,7 @@ class PaimonCompactionExecutorTest {
             }));
             ExecutionException failure = assertThrows(ExecutionException.class, future::get);
             assertFalse(PaimonCompactionExecutor.isNativeCompactionFailure(failure));
-            assertThrows(IllegalStateException.class, executor::auditAndSeal);
+            assertThrows(IllegalStateException.class, executor::audit);
         } finally {
             executor.shutdown();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -298,7 +326,7 @@ class PaimonCompactionExecutorTest {
             assertSame(fatalCause, failure.getCause().getCause());
             assertFalse(PaimonCompactionExecutor.isNativeCompactionFailure(failure));
             IllegalStateException auditFailure = assertThrows(
-                    IllegalStateException.class, executor::auditAndSeal);
+                    IllegalStateException.class, executor::audit);
             assertSame(wrapper, auditFailure.getCause());
         } finally {
             executor.shutdown();
@@ -336,25 +364,9 @@ class PaimonCompactionExecutorTest {
                     })));
             assertFalse(taskRan.get());
             assertSame(rejection,
-                    assertThrows(IllegalStateException.class, executor::auditAndSeal).getCause());
+                    assertThrows(IllegalStateException.class, executor::audit).getCause());
             assertFalse(PaimonCompactionExecutor.isNativeCompactionFailure(
                     new ExecutionException(rejection)));
-        } finally {
-            executor.shutdown();
-            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
-    void rejectedSubmissionAfterFinalPrepareSealMustRemainObservable() throws Exception {
-        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("sealed-rejection");
-        try {
-            executor.auditAndSeal();
-            RejectedExecutionException rejection = assertThrows(
-                    RejectedExecutionException.class,
-                    () -> executor.submit(task(PaimonCompactionExecutorTest::emptyResult)));
-            assertSame(rejection,
-                    assertThrows(IllegalStateException.class, executor::audit).getCause());
         } finally {
             executor.shutdown();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -372,7 +384,7 @@ class PaimonCompactionExecutorTest {
     }
 
     @Test
-    void completedFutureCancellationReturningFalseMustRemainHarmlessBeforeAndAfterSeal()
+    void completedFutureCancellationReturningFalseMustRemainHarmlessBeforeAndAfterStop()
             throws Exception {
         PaimonCompactionExecutor executor = new PaimonCompactionExecutor("completed-cancel");
         try {
@@ -380,7 +392,7 @@ class PaimonCompactionExecutorTest {
             future.get(5, TimeUnit.SECONDS);
             assertFalse(future.cancel(true));
             assertFalse(future.cancel(false));
-            assertDoesNotThrow(executor::auditAndSeal);
+            executor.cancelForStop();
             assertFalse(future.cancel(true));
             assertFalse(future.cancel(false));
             assertDoesNotThrow(executor::audit,
@@ -421,7 +433,7 @@ class PaimonCompactionExecutorTest {
             assertEquals(Boolean.TRUE, cancelled.get());
             assertTrue(future.isDone()); // get 还需要同一锁核对取消来源，不能在这里同步等待。
             assertInstanceOf(CancellationException.class,
-                    assertThrows(IllegalStateException.class, executor::auditAndSeal).getCause());
+                    assertThrows(IllegalStateException.class, executor::audit).getCause());
         } finally {
             releaseTask.countDown();
             try {
@@ -434,7 +446,7 @@ class PaimonCompactionExecutorTest {
     }
 
     @Test
-    void auditAndSealMustWaitForCancellationCriticalSectionAndObserveItsFailure() throws Exception {
+    void auditMustWaitForCancellationCriticalSectionAndObserveItsFailure() throws Exception {
         PaimonCompactionExecutor executor = new PaimonCompactionExecutor("cancel-audit-lock");
         CountDownLatch taskEntered = new CountDownLatch(1);
         CountDownLatch releaseTask = new CountDownLatch(1);
@@ -472,7 +484,7 @@ class PaimonCompactionExecutorTest {
             auditing = new Thread(() -> {
                 auditEntered.countDown();
                 try {
-                    executor.auditAndSeal();
+                    executor.audit();
                 } catch (Throwable failure) {
                     auditFailure.set(failure);
                 } finally {
@@ -545,7 +557,7 @@ class PaimonCompactionExecutorTest {
             assertFalse(future.isCancelled(), "等待调用者中断不能取消尚在执行的 Compaction");
             assertFalse(future.isDone(), "真实任务仍由 latch 阻塞");
             assertSame(observed.get(),
-                    assertThrows(IllegalStateException.class, executor::auditAndSeal).getCause());
+                    assertThrows(IllegalStateException.class, executor::audit).getCause());
             releaseTask.countDown();
             assertNotNull(future.get(5, TimeUnit.SECONDS));
             assertSame(observed.get(),

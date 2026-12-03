@@ -1,6 +1,8 @@
 package io.tapdata.connector.paimon.service;
 
 import io.tapdata.connector.paimon.util.SpillTestSupport;
+import io.tapdata.connector.paimon.commit.PaimonAsyncCommitScheduler;
+import io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator;
 import io.tapdata.connector.paimon.commit.PaimonServiceLifecycle;
 import io.tapdata.connector.paimon.config.PaimonConfig;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContractResolver;
@@ -22,7 +24,6 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -37,9 +38,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
-import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
-import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -70,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -93,7 +93,7 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(CoreOptions.ExpireExecutionMode.class)
-    void nativePartitionOverwriteMustFinishBeforeCloseReleasesSpillAndPhysicalOwner(
+    void nativePartitionOverwriteMustFinishBeforeStopReleasesPhysicalOwner(
             CoreOptions.ExpireExecutionMode mode) throws Exception {
         try (Fixture fixture = new Fixture(false, mode)) {
             fixture.startClose();
@@ -110,15 +110,17 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertFalse(fixture.closeReturned.await(200L, TimeUnit.MILLISECONDS),
                     "原生维护仍能提交 OVERWRITE 时，Service.close 必须仍在等待");
             assertNull(fixture.closeFailure.get());
-            assertFalse(fixture.context.cleanupComplete());
             assertEquals(0L, fixture.normalExitCount());
-            assertSpillPresent(fixture.spillDirectories);
+            if (mode == CoreOptions.ExpireExecutionMode.SYNC) {
+                assertFalse(fixture.context.cleanupComplete());
+                assertSpillPresent(fixture.spillDirectories);
+            }
             assertOwnerRejected(fixture.contender, fixture.table);
 
             Snapshot beforeOverwrite = fixture.table.latestSnapshot().orElseThrow(AssertionError::new);
-            assertEquals(Snapshot.CommitKind.COMPACT, beforeOverwrite.commitKind());
+            assertEquals(Snapshot.CommitKind.APPEND, beforeOverwrite.commitKind());
             assertEquals(3L, beforeOverwrite.commitIdentifier());
-            assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v2"),
+            assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v3"),
                     readRows(fixture.table), "过期维护尚未放行时，两份已确认业务仍然可读");
 
             fixture.releaseDrop.countDown();
@@ -129,7 +131,7 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertEquals(Snapshot.CommitKind.OVERWRITE, afterOverwrite.commitKind());
             assertEquals(beforeOverwrite.commitIdentifier(), afterOverwrite.commitIdentifier());
             assertEquals(COMMIT_USER, afterOverwrite.commitUser());
-            assertEquals(Collections.singletonList(LIVE_PARTITION + ":v2"), readRows(fixture.table),
+            assertEquals(Collections.singletonList(LIVE_PARTITION + ":v3"), readRows(fixture.table),
                     "真实过期策略仅移除旧分区，保留未过期分区的最新业务值");
             assertEquals(1, fixture.dropCalls.get());
             fixture.assertSafeNormalCompletion();
@@ -149,11 +151,93 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertEquals(1, fixture.hiddenErrorCalls.get(), "必须实际执行一次原生维护故障注入");
             assertEquals(0, fixture.dropCalls.get(), "快照维护失败后原生不会继续执行分区过期");
             Snapshot last = fixture.table.latestSnapshot().orElseThrow(AssertionError::new);
-            assertEquals(Snapshot.CommitKind.COMPACT, last.commitKind());
+            assertEquals(Snapshot.CommitKind.APPEND, last.commitKind());
             assertEquals(3L, last.commitIdentifier());
-            assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v2"),
+            assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v3"),
                     readRows(fixture.table));
             fixture.assertSafeNormalCompletion();
+        }
+    }
+
+    @Test
+    void asyncMaintenanceThatFinishesAfterTimeoutMustReleaseOwnerWithoutChangingStopResult()
+            throws Exception {
+        try (Fixture fixture = new Fixture(false, CoreOptions.ExpireExecutionMode.ASYNC)) {
+            fixture.startClose();
+            assertTrue(fixture.dropEntered.await(5L, TimeUnit.SECONDS));
+            assertTrue(fixture.identifierSaved.await(5L, TimeUnit.SECONDS));
+            assertEquals(4L, fixture.savedIdentifier.get());
+            assertOwnerRejected(fixture.contender, fixture.table);
+
+            fixture.nanos.set(TimeUnit.SECONDS.toNanos(60L));
+            join(fixture.closer);
+            Throwable timeout = fixture.closeFailure.get();
+            assertInstanceOf(PaimonStopController.StopTimeoutException.class, timeout);
+            assertSame(timeout, assertThrows(Exception.class, fixture.service::close));
+            assertOwnerRejected(fixture.contender, fixture.table);
+            fixture.releaseDrop.countDown();
+
+            awaitOwner(fixture.contender, TABLE_KEY, fixture.table);
+            assertTrue(fixture.nativeCommitter.getMaintainExecutor().isTerminated());
+            assertEquals(Snapshot.CommitKind.OVERWRITE,
+                    fixture.table.latestSnapshot().orElseThrow(AssertionError::new).commitKind());
+            assertEquals(4L, fixture.savedIdentifier.get(), "后台退役不得再次保存任务状态");
+            assertEquals(0, fixture.callbacks.get());
+            assertSame(timeout, assertThrows(Exception.class, fixture.service::close));
+        }
+    }
+
+    @Test
+    void healthyTableMustDrainAndAcceptANewWriterWhileSynchronousMaintenanceTimesOut()
+            throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            Identifier healthyId = Identifier.create("default", "healthy");
+            String healthyKey = healthyId.getFullName();
+            fixture.catalog.createTable(healthyId, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("dt", DataTypes.STRING())
+                    .column("value", DataTypes.STRING())
+                    .primaryKey("id")
+                    .option("bucket", "1")
+                    .build(), false);
+            FileStoreTable healthy = (FileStoreTable) fixture.catalog.getTable(healthyId);
+            String spillPath = Files.createDirectory(tempDir.resolve("healthy-spill")).toString();
+            try (PaimonTableWriteContext previousWriter = PaimonTableWriteContext.create(
+                    healthyKey, healthyId.getObjectName(), healthy, "old-writer", spillPath)) {
+                registerOwner(fixture.service, healthyKey, healthy);
+                contexts(fixture.service).put(healthyKey, previousWriter);
+                previousWriter.write(GenericRow.of(1, BinaryString.fromString(LIVE_PARTITION),
+                        BinaryString.fromString("previous")));
+                coordinator(fixture.service).acceptInitial(healthyKey, 1);
+
+                fixture.startClose();
+                assertTrue(fixture.dropEntered.await(5L, TimeUnit.SECONDS));
+                assertOwnerRejected(fixture.contender, fixture.table);
+                awaitOwner(fixture.contender, healthyKey, healthy);
+                assertFalse(fixture.closeReturned.await(100L, TimeUnit.MILLISECONDS));
+                assertEquals(Collections.singletonList(LIVE_PARTITION + ":previous"), readRows(healthy));
+
+                fixture.nanos.set(TimeUnit.SECONDS.toNanos(60L));
+                join(fixture.closer);
+                Throwable timeout = fixture.closeFailure.get();
+                assertInstanceOf(PaimonStopController.StopTimeoutException.class, timeout);
+                assertOwnerRejected(fixture.contender, fixture.table);
+
+                try (PaimonTableWriteContext newWriter = PaimonTableWriteContext.create(
+                        healthyKey, healthyId.getObjectName(), healthy, "new-writer", spillPath)) {
+                    newWriter.write(GenericRow.of(1, BinaryString.fromString(LIVE_PARTITION),
+                            BinaryString.fromString("new")));
+                    newWriter.commit();
+                    assertEquals(Collections.singletonList(LIVE_PARTITION + ":new"), readRows(healthy));
+                }
+                fixture.releaseDrop.countDown();
+                awaitOwner(fixture.contender, TABLE_KEY, fixture.table);
+                assertSame(timeout, assertThrows(Exception.class, fixture.service::close));
+                assertEquals(-1L, fixture.savedIdentifier.get(), "迟到提交确认不得写任务状态");
+            } finally {
+                unregisterOwner(fixture.service, healthyKey);
+                unregisterOwner(fixture.contender, healthyKey);
+            }
         }
     }
 
@@ -161,12 +245,14 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
         final CountDownLatch dropEntered = new CountDownLatch(1);
         final CountDownLatch releaseDrop = new CountDownLatch(1);
         final CountDownLatch closeReturned = new CountDownLatch(1);
+        final CountDownLatch identifierSaved = new CountDownLatch(1);
         final AtomicReference<Throwable> closeFailure = new AtomicReference<>();
         final AtomicReference<String> maintenanceStack = new AtomicReference<>();
         final AtomicInteger dropCalls = new AtomicInteger();
         final AtomicInteger hiddenErrorCalls = new AtomicInteger();
         final AtomicInteger callbacks = new AtomicInteger();
         final AtomicLong savedIdentifier = new AtomicLong(-1L);
+        final AtomicLong nanos = new AtomicLong();
         final List<String> infoMessages = new CopyOnWriteArrayList<>();
         Catalog catalog;
         FileStoreTable table;
@@ -254,7 +340,10 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
                 } : null;
                 nativeCommitter = newNativeCommitter(lastMaintenance, partitionExpire);
                 context = new PaimonTableWriteContext(TABLE_KEY, TABLE_NAME, COMMIT_USER, strategy,
-                        commitAdapter(nativeCommitter), io, spillDirectories, 3L, savedIdentifier::set,
+                        commitAdapter(nativeCommitter), io, spillDirectories, 3L, identifier -> {
+                            savedIdentifier.set(identifier);
+                            identifierSaved.countDown();
+                        },
                         compaction, PaimonNativeWriteAccess.of(writer));
 
                 Log log = mock(Log.class, invocation -> {
@@ -263,29 +352,34 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
                     }
                     return RETURNS_DEFAULTS.answer(invocation);
                 });
-                service = new PaimonService(config(), log, System::currentTimeMillis, () -> { });
+                service = new PaimonService(config(), log, System::currentTimeMillis, () -> { },
+                        PaimonAsyncCommitScheduler::newDaemonExecutor, nanos::get);
                 service.setFlushOffsetCallback(ignored -> callbacks.incrementAndGet());
                 service.startForTest();
                 contender = new PaimonService(config(), mock(Log.class), System::currentTimeMillis, () -> { });
                 registerOwner(service, table);
+                attachScope();
                 contexts(service).put(TABLE_KEY, context);
 
-                // 显式触发当前分区的原生 Compaction，使 clean STOP 的 final prepare 确实
-                // 有纯 Compaction envelope，从而进入真实 TableCommitImpl.maintain。
-                BinaryRow livePartition = null;
-                for (Split split : table.newReadBuilder().newScan().plan().splits()) {
-                    BinaryRow partition = ((DataSplit) split).partition();
-                    if (LIVE_PARTITION.equals(partition.getString(0).toString())) {
-                        livePartition = partition;
-                        break;
-                    }
-                }
-                assertNotNull(livePartition);
-                writer.compact(livePartition, 0, true);
+                // The final accepted business row triggers real maintenance when STOP drains the buffer.
+                context.write(GenericRow.of(1, BinaryString.fromString(LIVE_PARTITION),
+                        BinaryString.fromString("v3")));
+                coordinator(service).acceptInitial(TABLE_KEY, 1);
             } catch (Exception | Error failure) {
                 try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
                 throw failure;
             }
+        }
+
+        private void attachScope() throws Exception {
+            Field controllerField = PaimonService.class.getDeclaredField("stopController");
+            controllerField.setAccessible(true);
+            Field resourcesField = PaimonService.class.getDeclaredField("stopResources");
+            resourcesField.setAccessible(true);
+            PaimonStopResources.Scope scope = ((PaimonStopResources) resourcesField.get(service))
+                    .scope(TABLE_KEY, (PaimonStopController) controllerField.get(service));
+            scope.reserve("native maintenance test context").bind(context);
+            context.attachStopScope(scope);
         }
 
         private TableCommitImpl newNativeCommitter(Runnable expireSnapshots, PartitionExpire partitionExpire) {
@@ -321,7 +415,9 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertTrue(context.cleanupComplete());
             assertEquals(PaimonServiceLifecycle.State.CLOSED, lifecycle(service).state());
             assertEquals(4L, savedIdentifier.get());
-            assertEquals(0, callbacks.get(), "仅最终 Compaction 不得产生业务 offset callback");
+            assertEquals(0, callbacks.get(), "全量尾批无 CDC offset callback");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (normalExitCount() == 0 && System.nanoTime() < deadline) { Thread.sleep(10L); }
             assertEquals(1L, normalExitCount());
             for (String directory : spillDirectories) {
                 assertFalse(new File(directory).exists());
@@ -418,6 +514,12 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
         return (Map<String, PaimonTableWriteContext>) field.get(service);
     }
 
+    private static PaimonMicroBatchCoordinator coordinator(PaimonService service) throws Exception {
+        Field field = PaimonService.class.getDeclaredField("microBatchCoordinator");
+        field.setAccessible(true);
+        return (PaimonMicroBatchCoordinator) field.get(service);
+    }
+
     private static PaimonServiceLifecycle lifecycle(PaimonService service) throws Exception {
         Field field = PaimonService.class.getDeclaredField("lifecycle");
         field.setAccessible(true);
@@ -425,17 +527,39 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
     }
 
     private static void registerOwner(PaimonService service, FileStoreTable table) throws Exception {
+        registerOwner(service, TABLE_KEY, table);
+    }
+
+    private static void registerOwner(PaimonService service, String tableKey, FileStoreTable table) throws Exception {
         Method method = PaimonService.class.getDeclaredMethod(
                 "registerPhysicalTableOwner", String.class, FileStoreTable.class);
         method.setAccessible(true);
-        method.invoke(service, TABLE_KEY, table);
+        method.invoke(service, tableKey, table);
+    }
+
+    private static void awaitOwner(PaimonService service, String tableKey, FileStoreTable table) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        while (true) {
+            try {
+                registerOwner(service, tableKey, table);
+                return;
+            } catch (InvocationTargetException rejected) {
+                if (!(rejected.getCause() instanceof IllegalStateException)
+                        || System.nanoTime() >= deadline) { throw rejected; }
+                Thread.sleep(10L);
+            }
+        }
     }
 
     private static void unregisterOwner(PaimonService service) throws Exception {
+        unregisterOwner(service, TABLE_KEY);
+    }
+
+    private static void unregisterOwner(PaimonService service, String tableKey) throws Exception {
         if (service == null) { return; }
         Method method = PaimonService.class.getDeclaredMethod("unregisterPhysicalTableOwner", String.class);
         method.setAccessible(true);
-        method.invoke(service, TABLE_KEY);
+        method.invoke(service, tableKey);
     }
 
     private static void assertOwnerRejected(PaimonService service, FileStoreTable table) {

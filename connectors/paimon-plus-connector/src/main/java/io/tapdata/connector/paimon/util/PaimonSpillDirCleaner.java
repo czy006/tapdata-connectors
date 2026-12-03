@@ -1,5 +1,6 @@
 package io.tapdata.connector.paimon.util;
 
+import io.tapdata.connector.paimon.service.PaimonStopController;
 import io.tapdata.connector.paimon.service.PaimonStopResources;
 import org.apache.paimon.disk.BufferFileReader;
 import org.apache.paimon.disk.BufferFileWriter;
@@ -120,28 +121,19 @@ public final class PaimonSpillDirCleaner {
     public static IOManagerBuildResult resolveAndCreateIOManager(String configuredTmpDirs, String ownerLabel,
             PaimonStopResources.Scope scope) throws Exception {
         String[] roots = splitTmpDirRoots(resolveTmpDirs(configuredTmpDirs));
-        PaimonSpillLease lease = scope.create("provision spill lease",
+        PaimonSpillLease lease = scope.allocateForRollback("provision spill lease",
                 () -> PaimonSpillLease.provision(Arrays.asList(roots), ownerLabel));
-        IOManager[] created = new IOManager[1];
         IOManager manager;
         try {
-            // IOManager 的目录是懒创建的；先绑定原始对象，再物化目录/登记 owner。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/disk/IOManagerImpl.java#L60
-            manager = scope.create("allocate IOManager", () -> created[0] = IOManager.create(lease.ioRoots()));
+            // 保留迟到返回的原始 IOManager。Paimon 此时还未创建 Spill 通道目录。
+            manager = scope.allocateForRollback("allocate IOManager", () -> IOManager.create(lease.ioRoots()));
         } catch (Exception | Error failure) {
-            if (created[0] == null) {
-                PaimonSpillAudit.defaultAudit().record(PaimonSpillAudit.Event.IO_MANAGER_BUILD_FAILED,
-                        PaimonSpillAudit.details("owner", ownerLabel, "roots",
-                                Arrays.asList(lease.ioRoots()), "directoryState",
-                                PaimonLocalDirectories.describeRoots(Arrays.asList(lease.ioRoots()))), failure);
-                // 尚无 IOManager，也就没有任何使用者：立即退役全部根（Spec §4.4 第 4 步）。
-                for (PaimonSpillLease.Root root : lease.roots()) {
-                    Throwable rollback = root.retire();
-                    if (rollback != null) {
-                        failure.addSuppressed(rollback);
-                    }
-                }
-            }
+            PaimonSpillAudit.defaultAudit().record(PaimonSpillAudit.Event.IO_MANAGER_BUILD_FAILED,
+                    PaimonSpillAudit.details("owner", ownerLabel, "roots",
+                            Arrays.asList(lease.ioRoots()), "directoryState",
+                            PaimonLocalDirectories.describeRoots(Arrays.asList(lease.ioRoots()))), failure);
+            // 没有 IOManager 交给使用者，这些租约可以直接退役。
+            retireUnpublishedLease(lease, scope, failure);
             throw failure;
         }
         return registerCreatedIOManager(manager, lease, scope);
@@ -149,16 +141,33 @@ public final class PaimonSpillDirCleaner {
 
     private static IOManagerBuildResult registerCreatedIOManager(IOManager ioManager, PaimonSpillLease lease,
             PaimonStopResources.Scope scope) {
+        boolean ownershipProven = false;
         try {
-            scope.check("materialize spill directories");
+            // 即使停机已经发布，也只检查这个尚未交给写入者的 IOManager 自己的租约路径。
             List<String> paths = spillDirPaths(ioManager);
             Map<String, PaimonSpillLease.Root> owned = ownedRoots(paths, lease);
-            scope.run("register spill owners", () -> OWNERS.putAll(owned));
+            ownershipProven = true;
+            scope.controller().publish("register spill owners", () -> {
+                OWNERS.putAll(owned);
+                return null;
+            });
             PaimonSpillAudit.defaultAudit().record(PaimonSpillAudit.Event.IO_MANAGER_CREATED,
                     PaimonSpillAudit.details("owner", lease.ownerLabel(), "spillDirs", paths));
             return new IOManagerBuildResult(ioManager, paths);
-        } catch (Exception | Error failure) {
-            // IOManager 已构造：按 V1.2 语义保留租约与锁，不 close、不递归删除（Spec D6）。
+        } catch (RuntimeException | Error failure) {
+            if (ownershipProven && failure instanceof PaimonStopController.FrozenException) {
+                try {
+                    scope.teardown(ioManager::close);
+                } catch (Exception | Error rollback) {
+                    PaimonFailures.append(failure, rollback);
+                    scope.retain(failure);
+                    throw failure;
+                }
+                retireUnpublishedLease(lease, scope, failure);
+                throw failure;
+            }
+
+            // IOManager 已构造但目录归属不明确时按 Spec D6 保留租约与锁。
             List<java.util.Map<String, Object>> state =
                     PaimonLocalDirectories.describeRoots(Arrays.asList(lease.ioRoots()));
             failure.addSuppressed(new IOException("Paimon spill directory evidence: owner="
@@ -169,6 +178,19 @@ public final class PaimonSpillDirCleaner {
             if (failure instanceof Error) { throw (Error) failure; }
             throw new IllegalStateException("Paimon spill registration incomplete; lease retained", failure);
         }
+    }
+
+    private static void retireUnpublishedLease(PaimonSpillLease lease, PaimonStopResources.Scope scope,
+            Throwable failure) {
+        boolean retained = false;
+        for (PaimonSpillLease.Root root : lease.roots()) {
+            Throwable rollback = root.retire();
+            if (rollback != null) {
+                PaimonFailures.append(failure, rollback);
+                retained = true;
+            }
+        }
+        if (retained) { scope.retain(failure); }
     }
 
     /**

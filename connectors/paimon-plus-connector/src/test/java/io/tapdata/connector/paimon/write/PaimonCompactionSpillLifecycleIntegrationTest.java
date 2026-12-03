@@ -9,7 +9,6 @@ import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategy;
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategyContext;
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategyFactory;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -193,22 +192,12 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
     }
 
     @Test
-    void finalStopMustCommitAndDeleteDirectoryOnlyAfterRealSpillTerminates() throws Exception {
-        verifyRealSpillWait(true);
-    }
-
-    @Test
-    void plainResourceCloseMustAlsoWaitWithoutCancellingRealSpill() throws Exception {
-        verifyRealSpillWait(false);
-    }
-
-    @Test
     void realNativePrepareCancellationMustUnwindWithoutInlineWriterCloseOrEarlySpillDelete() throws Exception {
         verifyRealNativeCancellation(3, v -> GenericRow.of(1, BinaryString.fromString("v" + v)));
     }
 
     @Test
-    void reportedProductionDdlMustCancelRealHashDynamicSpillWithoutEarlyDeletion() throws Exception {
+    void realHashDynamicPrepareMustUnwindWithoutEarlySpillDeletion() throws Exception {
         catalog.dropTable(Identifier.create(DATABASE, TABLE), false);
         catalog.createTable(Identifier.create(DATABASE, TABLE),
                 io.tapdata.connector.paimon.FutureInhouseDateFixture.schema("SYNC"), false);
@@ -220,18 +209,63 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
         verifyRealNativeCancellation(12, io.tapdata.connector.paimon.FutureInhouseDateFixture::row);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void businessPrepareCanWaitInNativeCompactionAndUnwindOnStop(boolean forceCompact)
+            throws Exception {
+        FileStoreTable storedTable = table();
+        CountDownLatch noWait = new CountDownLatch(0);
+        BlockingSpillIOManager seedIO = BlockingSpillIOManager.owned(ioTmpDir, noWait, noWait);
+        try (Fixture seed = new Fixture(storedTable, "seed-business-snapshot", seedIO, noWait)) {
+            for (int version = 0; version < 3; version++) {
+                seed.context.write(GenericRow.of(1, BinaryString.fromString("v" + version)));
+                seed.context.commit();
+            }
+        }
+        assertThreeActiveFilesInBucketZero(storedTable);
+        long businessSnapshot = storedTable.latestSnapshot().orElseThrow(AssertionError::new).id();
+        // Paimon clamps stop-trigger to at least compaction-trigger. Restore three L0 files
+        // from the seeded snapshot before enabling the lower threshold on the new writer.
+        Map<String, String> options = new HashMap<>();
+        if (forceCompact) {
+            options.put("commit.force-compact", "true");
+        } else {
+            options.put("num-sorted-run.compaction-trigger", "2");
+            options.put("num-sorted-run.stop-trigger", "2");
+        }
+        FileStoreTable table = storedTable.copy(options);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        BlockingSpillIOManager io = BlockingSpillIOManager.owned(ioTmpDir, entered, release);
+        try (Fixture fixture = new Fixture(table, "business-prepare-cancel", io, release)) {
+            fixture.writer.compact(fixture.writer.getPartition(keyRow()), fixture.writer.getBucket(keyRow()), true);
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            assertRealSpillStack(io);
+            fixture.context.write(GenericRow.of(1, BinaryString.fromString("unconfirmed")));
+            Throwable failure = cancelWaitingPrepare(fixture, fixture.context::commit);
+            PaimonTableWriteContext.StopPrepareCancelled stop =
+                    assertInstanceOf(PaimonTableWriteContext.StopPrepareCancelled.class, failure);
+            assertTrue(fixture.lifecycle.isStopCancellation(stop.getCause()));
+            assertFalse(fixture.context.hasPendingCommit(), "压缩等待取消不能制造未确认提交");
+            assertFalse(fixture.lifecycle.isTerminated());
+            assertEquals(0, io.closeCount());
+            for (File directory : spillingDirsOf(io)) {
+                assertTrue(SpillTestSupport.ownerLockHeld(directory.getPath()));
+            }
+
+            release.countDown();
+            fixture.context.close();
+            assertEquals(businessSnapshot, table.latestSnapshot().orElseThrow(AssertionError::new).id());
+            assertThreeActiveFilesInBucketZero(table);
+        }
+    }
+
     private void verifyRealNativeCancellation(int versions,
             java.util.function.IntFunction<GenericRow> rowFactory) throws Exception {
         FileStoreTable table = table();
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         BlockingSpillIOManager io = BlockingSpillIOManager.owned(ioTmpDir, entered, release);
         try (Fixture fixture = new Fixture(table, "cancel-real-spill", io, release)) {
-            io.tapdata.connector.paimon.service.PaimonStopController controller =
-                    new io.tapdata.connector.paimon.service.PaimonStopController("native-cancel", 20, 1, 10);
-            io.tapdata.connector.paimon.service.PaimonStopResources.Scope scope =
-                    new io.tapdata.connector.paimon.service.PaimonStopResources().scope("native-writer", controller);
-            scope.reserve("context").bind(fixture.context);
-            fixture.context.attachStopScope(scope);
             for (int version = 0; version < versions; version++) {
                 fixture.context.write(rowFactory.apply(version));
                 fixture.context.commit();
@@ -246,25 +280,9 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             fixture.writer.compact(fixture.writer.getPartition(rowFactory.apply(0)), 0, true);
             assertTrue(entered.await(10, TimeUnit.SECONDS));
             assertRealSpillStack(io);
-            CountDownLatch prepareUnwound = new CountDownLatch(1);
-            fixture.closer = new Thread(() -> {
-                try {
-                    fixture.outcome.set(fixture.context.closeForStop(true, phase -> {
-                        if ("WAIT_COMPACTION".equals(phase)) { prepareUnwound.countDown(); }
-                    }));
-                } catch (Throwable failure) { fixture.closeFailure.set(failure); }
-                finally { fixture.closeReturned.countDown(); }
-            });
-            fixture.closer.setDaemon(true); fixture.closer.start();
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt cancellation = null;
-            while (cancellation == null && System.nanoTime() < end) {
-                cancellation = controller.pollCancellation();
-                if (cancellation == null) { Thread.sleep(5); }
-            }
-            assertNotNull(cancellation);
-            cancellation.requestCancellation();
-            assertTrue(prepareUnwound.await(3, TimeUnit.SECONDS), "真实 CompactFutureManager/prepare 必须异常退出");
+            cancelWaitingNativePrepare(fixture);
+            fixture.startClose();
+            assertTrue(fixture.closePhaseEntered.await(3, TimeUnit.SECONDS));
             assertFalse(fixture.lifecycle.isTerminated(), "Future 已取消，但真实 Spill 仍在 latch 内");
             assertFalse(((org.apache.paimon.operation.AbstractFileStoreWrite<?>) fixture.writer.getWrite()).writers().isEmpty(),
                     "不能把取消吞为空结果后内联关闭/移除 bucket writer");
@@ -279,9 +297,8 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             release.countDown();
             assertTrue(fixture.closeReturned.await(10, TimeUnit.SECONDS));
             assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED, fixture.outcome.get());
             assertEquals(snapshot, table.latestSnapshot().orElseThrow(AssertionError::new).id());
-            assertEquals(filesBefore, activeFileCount(table), "取消 final attempt 不得提交其 Compaction 文件");
+            assertEquals(filesBefore, activeFileCount(table), "取消压缩不能创建新的快照文件");
         }
     }
 
@@ -297,11 +314,6 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         BlockingSpillIOManager io = BlockingSpillIOManager.owned(ioTmpDir, new CountDownLatch(0), new CountDownLatch(0));
         try (Fixture fixture = new Fixture(table, "cancel-append", io, release)) {
-            io.tapdata.connector.paimon.service.PaimonStopController controller =
-                    new io.tapdata.connector.paimon.service.PaimonStopController("append-cancel", 20, 1, 10);
-            io.tapdata.connector.paimon.service.PaimonStopResources.Scope scope =
-                    new io.tapdata.connector.paimon.service.PaimonStopResources().scope("append", controller);
-            scope.reserve("context").bind(fixture.context); fixture.context.attachStopScope(scope);
             for (int v = 0; v < 3; v++) {
                 fixture.context.write(GenericRow.of(v, BinaryString.fromString("v" + v))); fixture.context.commit();
             }
@@ -315,30 +327,25 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             assertTrue(entered.await(3, TimeUnit.SECONDS));
             fixture.writer.compact(fixture.writer.getPartition(keyRow()), fixture.writer.getBucket(keyRow()), true);
             assertEquals(2, ((PaimonCompactionExecutor) fixture.lifecycle.compactionExecutor()).outstandingCount());
-            fixture.startClose(true);
+            cancelWaitingNativePrepare(fixture);
+            fixture.startClose();
             assertTrue(fixture.closePhaseEntered.await(3, TimeUnit.SECONDS));
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt cancellation = null;
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (cancellation == null && System.nanoTime() < end) { cancellation = controller.pollCancellation(); if (cancellation == null) { Thread.sleep(5); } }
-            assertNotNull(cancellation); cancellation.requestCancellation();
-            // 给真实 prepare 机会展开：只剩运行中的阻塞 task，queued native Future 已完成取消。
-            end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-            while (((PaimonCompactionExecutor) fixture.lifecycle.compactionExecutor()).outstandingCount() != 1 && System.nanoTime() < end) { Thread.sleep(5); }
+            assertEquals(1, ((PaimonCompactionExecutor) fixture.lifecycle.compactionExecutor()).outstandingCount());
             assertFalse(fixture.lifecycle.isTerminated()); assertEquals(0, io.closeCount());
             assertFalse(((org.apache.paimon.operation.AbstractFileStoreWrite<?>) fixture.writer.getWrite()).writers().isEmpty());
             release.countDown(); assertTrue(fixture.closeReturned.await(10, TimeUnit.SECONDS));
             assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED, fixture.outcome.get());
             assertEquals(snapshot, table.latestSnapshot().orElseThrow(AssertionError::new).id());
         }
     }
 
-    private void verifyRealSpillWait(boolean finalizeCompaction) throws Exception {
+    @Test
+    void closeMustKeepActiveSpillUntilPhysicalCompactionExit() throws Exception {
         FileStoreTable table = table();
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         BlockingSpillIOManager io = BlockingSpillIOManager.owned(ioTmpDir, entered, release);
-        try (Fixture fixture = new Fixture(table, "wait-" + finalizeCompaction, io, release)) {
+        try (Fixture fixture = new Fixture(table, "wait-spill", io, release)) {
             for (int version = 0; version < 3; version++) {
                 fixture.context.write(GenericRow.of(1, BinaryString.fromString("v" + version)));
                 fixture.context.commit();
@@ -349,7 +356,7 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
                     fixture.writer.getBucket(keyRow()), true);
             assertTrue(entered.await(10L, TimeUnit.SECONDS));
             assertRealSpillStack(io);
-            fixture.startClose(finalizeCompaction);
+            fixture.startClose();
             assertTrue(fixture.closePhaseEntered.await(5L, TimeUnit.SECONDS));
             assertFalse(fixture.closeReturned.await(250L, TimeUnit.MILLISECONDS),
                     "真实 Spill latch 未放行，close 必须完整等待");
@@ -366,19 +373,44 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS));
             joinAndAssertStopped(fixture.closer);
             assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS, fixture.outcome.get());
             assertTrue(fixture.lifecycle.compactionExecutor().isTerminated());
             assertTrue(fixture.context.cleanupComplete());
             assertEquals(1, io.closeCount());
 
-            Snapshot finalSnapshot = table.latestSnapshot().orElseThrow(AssertionError::new);
-            // 原生 stream commit 保留空 APPEND，再写 COMPACT；纯资源 close 不提交结果。
-            assertEquals(businessSnapshot + (finalizeCompaction ? 2L : 0L), finalSnapshot.id());
-            if (finalizeCompaction) {
-                assertEquals(Snapshot.CommitKind.COMPACT, finalSnapshot.commitKind());
-                assertEquals(1, activeFileCount(table));
-            } else {
-                assertEquals(3, activeFileCount(table));
+            assertEquals(businessSnapshot, table.latestSnapshot().orElseThrow(AssertionError::new).id());
+            assertEquals(3, activeFileCount(table));
+        }
+    }
+
+    private static void cancelWaitingNativePrepare(Fixture fixture) throws Exception {
+        // Direct native contract probe. The connector itself always prepares with false.
+        Throwable failure = cancelWaitingPrepare(fixture, () -> fixture.writer.prepareCommit(true, 100L));
+        assertTrue(fixture.lifecycle.isStopCancellation(failure), String.valueOf(failure));
+    }
+
+    private static Throwable cancelWaitingPrepare(Fixture fixture,
+            org.junit.jupiter.api.function.Executable action) throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread prepare = new Thread(() -> {
+            try { action.execute(); }
+            catch (Throwable caught) { failure.set(caught); }
+        }, "real-native-prepare-wait");
+        prepare.setDaemon(true);
+        prepare.start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!fixture.context.hasAwaitingCompaction() && System.nanoTime() < deadline) {
+                Thread.sleep(5L);
+            }
+            assertTrue(fixture.context.hasAwaitingCompaction(), "原生 prepare 必须实际进入压缩等待");
+            assertTrue(fixture.context.cancelCompactionForStop());
+            prepare.join(3_000L);
+            assertFalse(prepare.isAlive(), "受控取消必须解开原生 Future 等待");
+            return failure.get();
+        } finally {
+            if (prepare.isAlive()) {
+                fixture.release.countDown();
+                joinAndAssertStopped(prepare);
             }
         }
     }
@@ -416,7 +448,6 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
         final CountDownLatch closePhaseEntered = new CountDownLatch(1);
         final CountDownLatch closeReturned = new CountDownLatch(1);
         final AtomicReference<Throwable> closeFailure = new AtomicReference<>();
-        final AtomicReference<PaimonTableWriteContext.StopOutcome> outcome = new AtomicReference<>();
         TableWriteImpl<?> writer;
         StreamTableCommit rawCommitter;
         PaimonTableWriteContext context;
@@ -452,10 +483,11 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             }
         }
 
-        void startClose(boolean finalizeCompaction) {
+        void startClose() {
             closer = new Thread(() -> {
                 try {
-                    outcome.set(context.closeForStop(finalizeCompaction, phase -> closePhaseEntered.countDown()));
+                    closePhaseEntered.countDown();
+                    context.close();
                 } catch (Throwable failure) {
                     closeFailure.set(failure);
                 } finally {

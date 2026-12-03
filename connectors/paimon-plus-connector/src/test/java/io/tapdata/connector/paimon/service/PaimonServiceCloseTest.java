@@ -9,6 +9,7 @@ import io.tapdata.connector.paimon.write.PaimonTableCommitter;
 import io.tapdata.connector.paimon.write.PaimonTableWriteContext;
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategy;
 
+import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContract;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContractTestFactory;
 
 import io.tapdata.connector.paimon.config.PaimonConfig;
@@ -20,20 +21,33 @@ import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.cache.KVMap;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.KeyValue;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.mergetree.compact.MergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.compact.CompactTask;
 import org.apache.paimon.compact.CompactResult;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
+import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -60,6 +74,49 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class PaimonServiceCloseTest {
+
+    @ParameterizedTest
+    @CsvSource({
+            "DEDUPLICATE, false, , true",
+            "AGGREGATE, false, , false",
+            "AGGREGATE, true, , true",
+            "AGGREGATE, true, sum, false",
+            "PARTIAL_UPDATE, true, last_non_null_value, true",
+            "PARTIAL_UPDATE, true, sum, false"
+    })
+    void replayAdmissionRequiresIdempotentFieldOperations(CoreOptions.MergeEngine engine,
+            boolean ordered, String fieldFunction, boolean expected) {
+        RowType type = RowType.of(
+                new DataType[] {DataTypes.INT(), DataTypes.BIGINT(), DataTypes.INT()},
+                new String[] {"id", "seq", "amount"});
+        PaimonWriteSemanticContract contract =
+                new PaimonWriteSemanticContract(BucketMode.HASH_FIXED, false, engine,
+                        CoreOptions.ChangelogProducer.NONE, false, type,
+                        Collections.emptySet(), Collections.emptySet(), Collections.singleton("id"),
+                        Collections.emptySet(), null, -1);
+        Map<String, String> options = new HashMap<>();
+        if (ordered) { options.put("sequence.field", "seq"); }
+        if (fieldFunction != null) { options.put("fields.amount.aggregate-function", fieldFunction); }
+        assertEquals(expected, contract.supportsStopReplay(CoreOptions.fromMap(options)));
+    }
+
+    @Test
+    void nativeSumCountsTheSameSequenceAgain() {
+        Options options = new Options();
+        options.set("sequence.field", "seq");
+        options.set("fields.amount.aggregate-function", "sum");
+        MergeFunction<KeyValue> merge = AggregateMergeFunction.factory(options,
+                Arrays.asList("id", "seq", "amount"),
+                Arrays.asList(DataTypes.INT(), DataTypes.BIGINT(), DataTypes.INT()),
+                Collections.singletonList("id")).create();
+        KeyValue input = new KeyValue().replace(GenericRow.of(1), 20L, RowKind.INSERT,
+                GenericRow.of(1, 20L, 5));
+        merge.reset();
+        merge.add(input);
+        assertEquals(5, merge.getResult().value().getInt(2));
+        merge.add(input);
+        assertEquals(10, merge.getResult().value().getInt(2));
+    }
 
     @Test
     void queryMustHoldIngressUntilCatalogAccessCompletesAndRejectAfterStop() throws Exception {
@@ -199,7 +256,6 @@ class PaimonServiceCloseTest {
         service.close();
 
         verify(table.strategy, times(1)).prepareCommit(0L);
-        verify(table.strategy, times(1)).prepareFinalCommit(1L);
         verify(table.committer, times(1)).commit(anyLong(), anyList());
         verify(table.committer, never()).filterAndCommit(anyMap());
         verify(table.strategy, times(1)).close();
@@ -231,8 +287,6 @@ class PaimonServiceCloseTest {
         verify(healthy.committer, never()).filterAndCommit(anyMap());
         verify(failing.strategy, times(1)).close();
         verify(healthy.strategy, times(1)).close();
-        verify(failing.strategy, never()).prepareFinalCommit(anyLong());
-        verify(healthy.strategy, never()).prepareFinalCommit(anyLong());
         assertEquals(0, callbackCount.get());
     }
 
@@ -409,7 +463,7 @@ class PaimonServiceCloseTest {
     }
 
     @Test
-    void finalPrepareWithoutBusinessRowsMustRunOnceWithoutPublishingOffset() throws Exception {
+    void stopWithoutBusinessRowsMustSkipPrepareAndKeepOffsetUnchanged() throws Exception {
         PaimonService service = newService(config());
         AtomicInteger callbacks = new AtomicInteger();
         service.setFlushOffsetCallback(ignored -> callbacks.incrementAndGet());
@@ -420,7 +474,6 @@ class PaimonServiceCloseTest {
         service.close();
 
         verify(table.strategy, never()).prepareCommit(anyLong());
-        verify(table.strategy, times(1)).prepareFinalCommit(0L);
         verify(table.committer, never()).commit(anyLong(), anyList());
         assertEquals(0, callbacks.get());
         assertTrue(table.context.cleanupComplete());
@@ -526,6 +579,14 @@ class PaimonServiceCloseTest {
     @Test
     void stopDrainCallbackMayReenterCloseWithoutWaitingForItsOwnWorker() throws Exception {
         PaimonService service = newService(config());
+        PaimonService contender = newService(config());
+        org.apache.paimon.table.FileStoreTable physical = mock(org.apache.paimon.table.FileStoreTable.class);
+        when(physical.location()).thenReturn(
+                new org.apache.paimon.fs.Path("file:///reentrant-callback-" + java.util.UUID.randomUUID()));
+        Method register = PaimonService.class.getDeclaredMethod("registerPhysicalTableOwner",
+                String.class, org.apache.paimon.table.FileStoreTable.class);
+        register.setAccessible(true);
+
         AtomicInteger callbackCount = new AtomicInteger();
         AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
         service.setFlushOffsetCallback(
@@ -534,23 +595,32 @@ class PaimonServiceCloseTest {
                     try {
                         service.close();
                         assertEquals(PaimonServiceLifecycle.State.STOPPING, lifecycle(service).state());
-                        assertFalse(tableContexts(service).get("default.a").cleanupComplete(),
-                                "close worker 重入返回不能发布终态或提前清理资源");
+                        InvocationTargetException rejected = assertThrows(InvocationTargetException.class,
+                                () -> register.invoke(contender, "default.a", physical));
+                        assertTrue(rejected.getCause() instanceof IllegalStateException);
                     } catch (Throwable failure) {
                         callbackFailure.set(failure);
                     }
                 });
         service.startForTest();
         table(service, "a");
-        service.writeRecords(
-                Collections.singletonList(cdcEvent("a", 1)), tapTable("a"), connectorContext());
-        service.processHeartbeat(heartbeat("offset-reentrant", 123L, 456L));
+        register.invoke(service, "default.a", physical);
+        try {
+            service.writeRecords(
+                    Collections.singletonList(cdcEvent("a", 1)), tapTable("a"), connectorContext());
+            service.processHeartbeat(heartbeat("offset-reentrant", 123L, 456L));
 
-        service.close();
+            service.close();
 
-        assertEquals(1, callbackCount.get());
-        assertNull(callbackFailure.get());
-        assertEquals(PaimonServiceLifecycle.State.CLOSED, lifecycle(service).state());
+            assertEquals(1, callbackCount.get());
+            assertNull(callbackFailure.get());
+            assertEquals(PaimonServiceLifecycle.State.CLOSED, lifecycle(service).state());
+            register.invoke(contender, "default.a", physical);
+        } finally {
+            PaimonStopTestSupport.releaseInjectedOwner(service, "default.a");
+            PaimonStopTestSupport.releaseInjectedOwner(contender, "default.a");
+            contender.close();
+        }
     }
 
     @Test
@@ -789,7 +859,7 @@ class PaimonServiceCloseTest {
             assertTrue(second.isAlive());
             assertFalse(table.context.cleanupComplete());
             verify(table.strategy, never()).close();
-            verify(table.committer, never()).close();
+            verify(table.committer, org.mockito.Mockito.timeout(3000)).close();
         } finally {
             release.countDown();
         }
@@ -801,46 +871,38 @@ class PaimonServiceCloseTest {
         assertNull(secondFailure.get());
         assertTrue(compaction.compactionExecutor().isTerminated());
         assertTrue(table.context.cleanupComplete());
-        verify(table.strategy, times(1)).prepareFinalCommit(0L);
         verify(table.strategy, times(1)).close();
         verify(table.committer, times(1)).close();
     }
 
     @Test
-    void closeMustFinishAllTablesOnOneWorkerAfterBlockedResourceIsReleased() throws Exception {
+    void aBlockedCommitterAndWriterMustNotDelayRetirementOfAHealthyTable() throws Exception {
         PaimonService service = service();
         TableFixture firstTable = table(service, "a");
         TableFixture secondTable = table(service, "b");
-        CountDownLatch firstCloseEntered = new CountDownLatch(1);
-        CountDownLatch releaseFirstClose = new CountDownLatch(1);
-        AtomicInteger closeCount = new AtomicInteger();
-        List<String> closingThreads = Collections.synchronizedList(new ArrayList<>());
-        org.mockito.stubbing.Answer<Void> close = invocation -> {
-            closingThreads.add(Thread.currentThread().getName());
-            if (closeCount.incrementAndGet() == 1) {
-                firstCloseEntered.countDown();
-                awaitUninterruptibly(releaseFirstClose);
-            }
+        CountDownLatch firstClosesEntered = new CountDownLatch(2);
+        CountDownLatch releaseFirstCloses = new CountDownLatch(1);
+        org.mockito.stubbing.Answer<Void> blockClose = invocation -> {
+            firstClosesEntered.countDown();
+            awaitUninterruptibly(releaseFirstCloses);
             return null;
         };
-        doAnswer(close).when(firstTable.strategy).close();
-        doAnswer(close).when(secondTable.strategy).close();
+        doAnswer(blockClose).when(firstTable.strategy).close();
+        doAnswer(blockClose).when(firstTable.committer).close();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread caller = closeInDaemonThread(service, failure, "paimon-stop-all-resources");
         try {
-            assertTrue(firstCloseEntered.await(5L, TimeUnit.SECONDS));
-            caller.join(400L);
+            assertTrue(firstClosesEntered.await(5L, TimeUnit.SECONDS));
+            verify(secondTable.strategy, org.mockito.Mockito.timeout(3000)).close();
+            verify(secondTable.committer, org.mockito.Mockito.timeout(3000)).close();
             assertTrue(caller.isAlive());
-            assertEquals(1, closeCount.get());
+            assertFalse(firstTable.context.cleanupComplete());
         } finally {
-            releaseFirstClose.countDown();
+            releaseFirstCloses.countDown();
         }
         caller.join(3_000L);
         assertFalse(caller.isAlive());
         assertNull(failure.get());
-        assertEquals(2, closingThreads.size());
-        assertEquals(closingThreads.get(0), closingThreads.get(1));
-        assertEquals(closeWorker(service).getName(), closingThreads.get(0));
         assertTrue(firstTable.context.cleanupComplete());
         assertTrue(secondTable.context.cleanupComplete());
         verify(firstTable.committer, times(1)).close();
@@ -855,11 +917,6 @@ class PaimonServiceCloseTest {
         TableFixture table = table(service, "a");
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch allowFinalPrepare = new CountDownLatch(1);
-        when(table.strategy.prepareFinalCommit(anyLong())).thenAnswer(invocation -> {
-            awaitUninterruptibly(allowFinalPrepare);
-            return Collections.emptyList();
-        });
         doAnswer(invocation -> {
             entered.countDown();
             awaitUninterruptibly(release);
@@ -868,14 +925,6 @@ class PaimonServiceCloseTest {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread caller = closeInDaemonThread(service, failure, "paimon-stop-info-progress");
         try {
-            long awaitingDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
-            while (caller.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < awaitingDeadline) {
-                Thread.yield();
-            }
-            assertEquals(Thread.State.TIMED_WAITING, caller.getState());
-            // 阶段切换刻意晚于 caller 首次 await；固定 5 秒轮询会把心跳漏到第二轮。
-            Thread.sleep(250L);
-            allowFinalPrepare.countDown();
             assertTrue(entered.await(5L, TimeUnit.SECONDS));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8L);
             while (countEvents(events, "event=waiting") == 0 && System.nanoTime() < deadline) {
@@ -893,12 +942,11 @@ class PaimonServiceCloseTest {
             assertTrue(waiting.contains("owner="), waiting);
             assertTrue(waiting.contains("elapsedMs="), waiting);
             assertTrue(waiting.contains("phaseElapsedMs="), waiting);
-            for (String field : new String[] {"attempt=", "remainingMs=", "cancelRequested=",
-                    "executorTerminated=true", "prepareReturned=true", "inFlightAction="}) {
+            for (String field : new String[] {"remainingMs=", "cancelRequested=true",
+                    "executorTerminated=true", "inFlightAction="}) {
                 assertTrue(waiting.contains(field), waiting);
             }
         } finally {
-            allowFinalPrepare.countDown();
             release.countDown();
         }
         caller.join(3_000L);
@@ -948,7 +996,7 @@ class PaimonServiceCloseTest {
 
         assertFalse(table.context.cleanupComplete());
         verify(table.strategy, times(1)).close();
-        verify(table.committer, never()).close();
+        verify(table.committer, times(1)).close();
         assertEquals(0, countEvents(events, "正常退出"));
         awaitEvent(events, "event=finished");
         assertEquals(1, countEvents(events, "event=finished"));
@@ -982,45 +1030,45 @@ class PaimonServiceCloseTest {
     }
 
     @Test
-    void finalNativeCompactionFailureMustLogCauseThenNormalDiscardedOutcome() throws Exception {
+    void independentStorageFailureDuringCancellationMustFailStop() throws Exception {
         List<String> events = Collections.synchronizedList(new ArrayList<>());
         PaimonService service = new PaimonService(config(), recordingStopLog(events), () -> 100L, () -> { });
         service.startForTest();
-        PaimonCompactionLifecycle executor = PaimonCompactionLifecycle.forTable("default.a");
-        TableFixture table = tableWithLifecycle(service, "a", executor);
+        PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("default.a");
+        TableFixture table = tableWithLifecycle(service, "a", lifecycle);
         IOException cause = new IOException("真实 task 内部的 spill channel 故障");
-        java.util.concurrent.Future<CompactResult> result = executor.compactionExecutor().submit(
-                failingCompaction(cause));
-        when(table.strategy.prepareFinalCommit(0L)).thenAnswer(invocation -> {
-            result.get();
-            return Collections.emptyList();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        java.util.concurrent.Future<CompactResult> result = lifecycle.compactionExecutor().submit(new CompactTask(null) {
+            @Override
+            protected CompactResult doCompact() throws Exception {
+                started.countDown();
+                awaitUninterruptibly(release);
+                throw cause;
+            }
         });
-
-        assertDoesNotThrow(service::close);
-        assertDoesNotThrow(service::close);
-
-        assertTrue(executor.compactionExecutor().isTerminated());
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        assertTrue(started.await(5L, TimeUnit.SECONDS));
+        Thread closer = closeInDaemonThread(service, failure, "paimon-stop-compaction-io-failure");
+        try {
+            verify(table.committer, org.mockito.Mockito.timeout(3000)).close();
+            assertTrue(table.context.compactionCancellationRequested());
+            assertTrue(result.isCancelled());
+            verify(table.strategy, never()).close();
+        } finally {
+            release.countDown();
+        }
+        closer.join(3_000L);
+        assertFalse(closer.isAlive());
+        assertSame(cause, failure.get().getCause());
+        assertSame(failure.get(), assertThrows(Exception.class, service::close));
+        assertTrue(lifecycle.compactionExecutor().isTerminated());
         assertTrue(table.context.cleanupComplete());
         verify(table.committer, never()).commit(anyLong(), anyList());
-        verify(table.committer, never()).filterAndCommit(anyMap());
         verify(table.strategy, times(1)).close();
-        verify(table.committer, times(1)).close();
-        awaitEvent(events, "event=compaction-discarded");
-        assertEquals(1, countEvents(events, "event=compaction-discarded"));
-        awaitEvent(events, "event=finished");
-        assertEquals(1, countEvents(events, "event=finished"));
-        String discarded = events.stream().filter(event -> event.contains("event=compaction-discarded"))
-                .findFirst().get();
-        assertTrue(discarded.contains("java.util.concurrent.ExecutionException"), discarded);
-        assertTrue(discarded.contains("NativeCompactionFailure"), discarded);
-        assertTrue(discarded.contains("Caused by: java.io.IOException: " + cause.getMessage()), discarded);
-        assertTrue(discarded.contains("at "), "必须保留异常堆栈而非只打印 message");
-        assertTrue(discarded.contains("identifier=0"), discarded);
-        String terminal = events.stream().filter(event -> event.contains("event=finished")).findFirst().get();
-        assertTrue(terminal.contains("outcome=SUCCESS_COMPACTION_DISCARDED"), terminal);
-        assertTrue(terminal.contains("discardedTables=1"), terminal);
-        assertTrue(terminal.contains("正常退出"), terminal);
-        assertTrue(events.indexOf(discarded) < events.indexOf(terminal));
+        awaitEvent(events, "outcome=FAILED");
+        assertEquals(1, countEvents(events, "outcome=FAILED"));
+        assertEquals(0, countEvents(events, "正常退出"));
     }
 
     @Test
@@ -1033,6 +1081,9 @@ class PaimonServiceCloseTest {
         IOException cause = new IOException("真实 task 内部的 spill channel 故障");
         java.util.concurrent.Future<CompactResult> result = executor.compactionExecutor().submit(
                 failingCompaction(cause));
+        java.util.concurrent.ExecutionException completedFailure = assertThrows(
+                java.util.concurrent.ExecutionException.class, () -> result.get(5L, TimeUnit.SECONDS));
+        assertSame(cause, completedFailure.getCause().getCause());
         when(table.strategy.prepareCommit(0L)).thenAnswer(invocation -> {
             result.get();
             return Collections.emptyList();
@@ -1044,7 +1095,6 @@ class PaimonServiceCloseTest {
 
         assertSame(cause, failure.getCause().getCause());
         assertSame(failure, assertThrows(java.util.concurrent.ExecutionException.class, service::close));
-        verify(table.strategy, never()).prepareFinalCommit(anyLong());
         verify(table.committer, never()).commit(anyLong(), anyList());
         assertTrue(table.context.cleanupComplete());
         assertEquals(0, countEvents(events, "event=compaction-discarded"));
@@ -1053,8 +1103,93 @@ class PaimonServiceCloseTest {
         assertEquals(1, countEvents(events, "outcome=FAILED"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(ReplayBoundary.class)
+    void stoppedPrepareMustWarnOnlyWhenTheUnconfirmedSourceWindowCanBeReplayed(ReplayBoundary boundary)
+            throws Exception {
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        PaimonConfig config = config();
+        config.setStopTimeoutSeconds(3);
+        PaimonService service = new PaimonService(config, recordingStopLog(events), () -> 100L, () -> { });
+        AtomicInteger callbacks = new AtomicInteger();
+        service.setFlushOffsetCallback(offset -> callbacks.incrementAndGet());
+        service.startForTest();
+        PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("default.a");
+        TableFixture table = tableWithLifecycle(service, "a", lifecycle);
+        PaimonMicroBatchCoordinator coordinator = coordinator(service);
+        if (boundary == ReplayBoundary.NON_IDEMPOTENT_COMMIT
+                || boundary == ReplayBoundary.NON_IDEMPOTENT_COMMIT_AFTER_CALLBACK) {
+            TableFixture append = table(service, "append");
+            when(append.strategy.bucketMode()).thenReturn(BucketMode.BUCKET_UNAWARE);
+            coordinator.acceptCdc("default.append", 1, Collections.singleton("source-a"), 100L);
+            append.context.commit();
+            coordinator.publishCommit(coordinator.captureCommitTarget("default.append"), 100L);
+            if (boundary == ReplayBoundary.NON_IDEMPOTENT_COMMIT_AFTER_CALLBACK) {
+                service.processHeartbeat(heartbeat("delivered-only", 100L, 100L));
+                assertEquals(1, callbacks.get());
+            }
+        }
+        if (boundary == ReplayBoundary.IDEMPOTENT_SINGLE_LANE
+                || boundary == ReplayBoundary.DEDUPLICATE_TWO_LANES) {
+            TableFixture deduplicate = table(service, "deduplicate");
+            Field history = PaimonService.class.getDeclaredField("replaySafeTableHistory");
+            history.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, Boolean> replaySafe = (Map<String, Boolean>) history.get(service);
+            replaySafe.put("default.deduplicate", true);
+            coordinator.acceptCdc("default.deduplicate", 1, Collections.singleton("source-a"), 100L);
+            if (boundary == ReplayBoundary.DEDUPLICATE_TWO_LANES) {
+                coordinator.acceptCdc("default.deduplicate", 1, Collections.singleton("source-b"), 100L);
+            }
+            deduplicate.context.commit();
+            coordinator.publishCommit(coordinator.captureCommitTarget("default.deduplicate"), 100L);
+        }
+        coordinator.acceptCdc("default.a", 1, Collections.singleton("source-a"), 100L);
+        if (boundary == ReplayBoundary.INITIAL_SYNC) { coordinator.acceptInitial("default.a", 1); }
+        service.processHeartbeat(heartbeat("unconfirmed", 101L, 101L));
+
+        CountDownLatch entered = new CountDownLatch(1);
+        java.util.concurrent.Future<CompactResult> compact = lifecycle.compactionExecutor().submit(new CompactTask(null) {
+            @Override
+            protected CompactResult doCompact() throws InterruptedException {
+                entered.countDown();
+                new CountDownLatch(1).await();
+                throw new AssertionError("Compaction must exit through the controlled interrupt");
+            }
+        });
+        when(table.strategy.prepareCommit(0L)).thenAnswer(invocation -> {
+            compact.get();
+            return Collections.emptyList();
+        });
+        assertTrue(entered.await(5L, TimeUnit.SECONDS));
+
+        if (boundary == ReplayBoundary.CDC_ONLY || boundary == ReplayBoundary.IDEMPOTENT_SINGLE_LANE) {
+            assertDoesNotThrow(service::close);
+            assertDoesNotThrow(service::close);
+            awaitEvent(events, "event=replay-required");
+            assertEquals(1, countEvents(events, "event=replay-required"));
+            awaitEvent(events, "outcome=SUCCESS_REPLAY_REQUIRED");
+            assertTrue(events.stream().anyMatch(message -> message.contains("replayRequiredTables=[default.a]")));
+        } else {
+            assertThrows(PaimonTableWriteContext.StopPrepareCancelled.class, service::close);
+            awaitEvent(events, "outcome=FAILED ");
+            assertEquals(1, countEvents(events, "outcome=FAILED "));
+            assertEquals(0, countEvents(events, "event=replay-required"));
+        }
+        assertTrue(compact.isCancelled());
+        assertTrue(lifecycle.compactionExecutor().isTerminated());
+        assertEquals(boundary == ReplayBoundary.NON_IDEMPOTENT_COMMIT_AFTER_CALLBACK ? 1 : 0, callbacks.get());
+        verify(table.committer, never()).commit(anyLong(), anyList());
+        verify(table.committer, never()).filterAndCommit(anyMap());
+    }
+
+    private enum ReplayBoundary {
+        CDC_ONLY, INITIAL_SYNC, NON_IDEMPOTENT_COMMIT, NON_IDEMPOTENT_COMMIT_AFTER_CALLBACK,
+        IDEMPOTENT_SINGLE_LANE, DEDUPLICATE_TWO_LANES
+    }
+
     @Test
-    void businessWriteFailureMustNotEnterFinalCompactionWaiver() throws Exception {
+    void businessWriteFailureMustRemainStopFailure() throws Exception {
         List<String> events = Collections.synchronizedList(new ArrayList<>());
         PaimonService service = new PaimonService(config(), recordingStopLog(events), () -> 100L, () -> { });
         service.startForTest();
@@ -1066,7 +1201,6 @@ class PaimonServiceCloseTest {
                 Collections.singletonList(cdcEvent("a", 1)), tapTable("a"), connectorContext())));
         assertSame(failure, assertThrows(Exception.class, service::close));
 
-        verify(table.strategy, never()).prepareFinalCommit(anyLong());
         verify(table.committer, never()).commit(anyLong(), anyList());
         assertTrue(table.context.cleanupComplete());
         assertEquals(0, countEvents(events, "event=compaction-discarded"));
@@ -1075,7 +1209,7 @@ class PaimonServiceCloseTest {
         assertEquals(1, countEvents(events, "outcome=FAILED"));
     }
 
-    @org.junit.jupiter.params.ParameterizedTest(name = "公开业务入口 {0} 的 Error 必须锁存并阻止最终豁免")
+    @org.junit.jupiter.params.ParameterizedTest(name = "公开业务入口 {0} 的 Error 必须保留为停机失败")
     @org.junit.jupiter.params.provider.EnumSource(HardErrorStage.class)
     void publicBusinessErrorMustFenceStopUntilSafeCleanupAndReleaseOwner(HardErrorStage stage)
             throws Exception {
@@ -1125,19 +1259,29 @@ class PaimonServiceCloseTest {
             assertSame(original, assertThrows(AssertionError.class, service::close));
             assertSame(original, assertThrows(AssertionError.class, service::close));
 
-            verify(table.strategy, never()).prepareFinalCommit(anyLong());
-            verify(table.strategy, times(1)).close();
             verify(table.committer, times(1)).close();
-            assertTrue(table.context.cleanupComplete());
+            if (stage == HardErrorStage.COMMIT) {
+                assertTrue(table.context.hasPendingCommit());
+                assertTrue(table.context.cleanupComplete());
+                verify(table.strategy, times(1)).close();
+                InvocationTargetException rejection = assertThrows(InvocationTargetException.class,
+                        () -> register.invoke(nextService, "default.a", physical));
+                assertTrue(rejection.getCause() instanceof IllegalStateException);
+                awaitEvent(events, "outcome=FAILED_RETAINED");
+                assertEquals(1, countEvents(events, "outcome=FAILED_RETAINED"));
+            } else {
+                verify(table.strategy, times(1)).close();
+                assertTrue(table.context.cleanupComplete());
+                awaitEvent(events, "outcome=FAILED ");
+                assertEquals(1, countEvents(events, "outcome=FAILED "));
+                assertDoesNotThrow(() -> register.invoke(nextService, "default.a", physical));
+            }
             assertEquals(stage == HardErrorStage.OFFSET_CALLBACK ? 1 : 0, callbacks.get());
             assertEquals(0, countEvents(events, "event=compaction-discarded"));
             assertEquals(0, countEvents(events, "正常退出"));
-            awaitEvent(events, "outcome=FAILED");
-            assertEquals(1, countEvents(events, "outcome=FAILED"));
-            assertDoesNotThrow(() -> register.invoke(nextService, "default.a", physical));
         } finally {
             try { service.close(); } catch (Throwable expectedFailure) { /* 保留测试注入的硬失败。 */ }
-            unregister.invoke(service, "default.a");
+            PaimonStopTestSupport.releaseInjectedOwner(service, "default.a");
             unregister.invoke(nextService, "default.a");
             nextService.close();
         }
@@ -1173,7 +1317,9 @@ class PaimonServiceCloseTest {
     private static Log recordingStopLog(List<String> events) {
         return mock(Log.class, invocation -> {
             Object[] arguments = invocation.getArguments();
-            if ("info".equals(invocation.getMethod().getName()) && arguments.length > 0
+            if (("info".equals(invocation.getMethod().getName())
+                    || "warn".equals(invocation.getMethod().getName())
+                    || "error".equals(invocation.getMethod().getName())) && arguments.length > 0
                     && arguments[0] instanceof String && ((String) arguments[0]).startsWith("[paimon-stop]")) {
                 events.add((String) arguments[0]);
             }
@@ -1258,7 +1404,6 @@ class PaimonServiceCloseTest {
                 .thenReturn(PaimonWriteSemanticContractTestFactory.forMode(
                         BucketMode.HASH_FIXED, new DataField(0, "id", DataTypes.INT())));
         when(strategy.prepareCommit(anyLong())).thenReturn(Collections.emptyList());
-        when(strategy.prepareFinalCommit(anyLong())).thenReturn(Collections.emptyList());
         when(committer.filterAndCommit(anyMap())).thenReturn(0);
         String tableKey = "default." + tableName;
         tableContexts(service)

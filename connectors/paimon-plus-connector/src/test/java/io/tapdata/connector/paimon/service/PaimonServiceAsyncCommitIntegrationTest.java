@@ -148,7 +148,15 @@ class PaimonServiceAsyncCommitIntegrationTest {
                 staleFuture = executor.submit(staleTask);
                 awaitBlocked(schedulerThread);
 
-                fixture.service.clearTable("t");
+                // Exercise the DDL body while this fixture deliberately holds the private monitor.
+                // The public entry dispatches to another worker, which cannot re-enter this monitor.
+                java.lang.reflect.Method body = java.util.Arrays.stream(PaimonService.class.getDeclaredMethods())
+                        .filter(method -> method.getName().equals("runTableDdlInternal")).findFirst().get();
+                body.setAccessible(true);
+                Object action = java.lang.reflect.Proxy.newProxyInstance(PaimonService.class.getClassLoader(),
+                        new Class<?>[] {body.getParameterTypes()[3]}, (proxy, method, arguments) -> null);
+                body.invoke(fixture.service, "default.t", "t", false, action,
+                        (java.util.function.BooleanSupplier) () -> false);
                 tableContexts(fixture.service).put("default.t", replacementContext);
                 fixture.write(2);
             }

@@ -117,7 +117,7 @@ class PaimonNativeCommitterCloseTest {
         Thread closer;
 
         Fixture(boolean startStop) throws Exception {
-            PaimonStopController controller = new PaimonStopController("native-close", 1, 1, 1);
+            PaimonStopController controller = new PaimonStopController("native-close", 1);
             scope = new PaimonStopResources().scope("native-close", controller);
             commit = nativeCommit(raw, () -> {
                 entered.countDown();

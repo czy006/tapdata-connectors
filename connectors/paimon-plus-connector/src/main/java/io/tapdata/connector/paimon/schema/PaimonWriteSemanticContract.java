@@ -1,5 +1,6 @@
 package io.tapdata.connector.paimon.schema;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.table.BucketMode;
@@ -75,6 +76,27 @@ public final class PaimonWriteSemanticContract {
 
     public MergeEngine mergeEngine() {
         return mergeEngine;
+    }
+
+    public boolean supportsStopReplay(CoreOptions options) {
+        if (primaryKeys.isEmpty() || bucketMode == BucketMode.BUCKET_UNAWARE) { return false; }
+        if (mergeEngine == MergeEngine.DEDUPLICATE) { return true; }
+        List<String> sequenceFields = options.sequenceField();
+        if (sequenceFields.isEmpty()
+                || (mergeEngine != MergeEngine.AGGREGATE && mergeEngine != MergeEngine.PARTIAL_UPDATE)) {
+            return false;
+        }
+        // Paimon sorts by sequence, then still feeds each event into its aggregate functions.
+        // Only replacement semantics are proven safe when the same source event is replayed.
+        for (String field : targetFields) {
+            if (primaryKeys.contains(field) || sequenceFields.contains(field)) { continue; }
+            String function = options.fieldAggFunc(field);
+            if (function == null) { function = options.fieldsDefaultFunc(); }
+            if (function != null && !"last_value".equals(function) && !"last_non_null_value".equals(function)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public ChangelogProducer changelogProducer() {

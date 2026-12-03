@@ -55,18 +55,21 @@ class PaimonSpecTest {
     }
 
     @Test
-    void stopBudgetsMustBeServiceScopedPositiveIntegersWithThreeLocales() throws Exception {
+    void stopBudgetIsServiceScopedWithThreeLocales() throws Exception {
         JsonObject spec = loadSpec();
-        JsonObject properties = spec.getAsJsonObject("configOptions").getAsJsonObject("node").getAsJsonObject("properties");
-        String[] keys = {"stopTimeoutSeconds", "finalCompactionTimeoutSeconds", "compactionCancelGraceSeconds"};
-        int[] defaults = {180, 120, 30};
-        for (int i = 0; i < keys.length; i++) {
-            JsonObject field = properties.getAsJsonObject(keys[i]);
-            assertEquals(defaults[i], field.get("default").getAsInt()); assertFalse(field.has("x-perTable"));
-            assertEquals(1, field.getAsJsonObject("x-component-props").get("min").getAsInt());
-            assertEquals(0, field.getAsJsonObject("x-component-props").get("precision").getAsInt());
+        JsonObject properties = spec.getAsJsonObject("configOptions")
+                .getAsJsonObject("node").getAsJsonObject("properties");
+        JsonObject field = properties.getAsJsonObject("stopTimeoutSeconds");
+        assertEquals(60, field.get("default").getAsInt());
+        assertFalse(field.has("x-perTable"));
+        assertEquals(1, field.getAsJsonObject("x-component-props").get("min").getAsInt());
+        assertEquals(0, field.getAsJsonObject("x-component-props").get("precision").getAsInt());
+        for (String key : Arrays.asList("finalCompactionTimeoutSeconds", "compactionCancelGraceSeconds")) {
+            assertFalse(properties.has(key));
             for (String locale : Arrays.asList("en_US", "zh_CN", "zh_TW")) {
-                assertTrue(spec.getAsJsonObject("messages").getAsJsonObject(locale).get(keys[i]).getAsString().length() > 0);
+                JsonObject messages = spec.getAsJsonObject("messages").getAsJsonObject(locale);
+                assertFalse(messages.has(key));
+                assertTrue(messages.has("stopTimeoutSeconds"));
             }
         }
     }

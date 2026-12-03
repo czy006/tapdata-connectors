@@ -13,8 +13,7 @@ final class PaimonStopTestSupport {
         Map<String, String> physical = (Map<String, String>) field(service, "physicalTableByLogicalTable");
         String hash = physical.remove(table);
         if (hash != null) {
-            ((Map<String, String>) field(service, "ACTIVE_PHYSICAL_TABLE_OWNERS"))
-                    .remove(hash, field(service, "serviceWriterOwner") + ":" + table);
+            PaimonJvmTableRegistry.release(hash, ((Map<String, String>) field(service, "tableOwnerTokens")).remove(table));
         }
         ((Set<String>) field(service, "unsafeResourceOwners")).remove(table);
     }

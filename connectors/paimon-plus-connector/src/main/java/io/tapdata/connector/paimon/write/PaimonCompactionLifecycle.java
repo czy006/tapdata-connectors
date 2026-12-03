@@ -28,17 +28,30 @@ public final class PaimonCompactionLifecycle {
         if (executor != null) { executor.attachStopController(controller); }
     }
 
-    public void beginFinal(PaimonStopController.FinalAttempt attempt) {
-        if (!attempt.belongsTo(this)) { throw new IllegalArgumentException("Foreign lifecycle"); }
-        if (executor != null) { executor.beginFinal(attempt); }
+    void trackOutputs(io.tapdata.connector.paimon.fs.PaimonGuardedFileIO.Outputs outputs) {
+        if (executor != null) { executor.trackOutputs(outputs); }
     }
-    public void cancelForStop(PaimonStopController.FinalAttempt attempt) {
-        if (!attempt.belongsTo(this)) { throw new IllegalArgumentException("Foreign lifecycle"); }
-        if (executor != null) { executor.cancelForStop(attempt); }
+
+    public boolean cancelForStop() { return executor != null && executor.cancelForStop(); }
+
+    boolean cancelForTableClose() { return executor != null && executor.cancelForTableClose(); }
+
+    boolean isTaskStopCancellation(Throwable failure) {
+        return executor != null && executor.isTaskStopCancellation(failure);
     }
-    public boolean isStopCancellation(Throwable failure, PaimonStopController.FinalAttempt attempt) {
-        return executor != null && executor.isStopCancellation(failure, attempt);
+
+    public boolean hasAwaitingBusiness() { return executor != null && executor.hasAwaitingBusiness(); }
+
+    public boolean cancellationRequested() {
+        return executor != null && executor.stopCancellationRequested();
     }
+
+    public boolean hasSubmittedCompaction() { return executor != null && executor.hasSubmittedCompaction(); }
+
+    public boolean isStopCancellation(Throwable failure) {
+        return executor != null && executor.isStopCancellation(failure);
+    }
+
     public boolean isTerminated() { return executor == null || executor.isTerminated(); }
     public void shutdown() { if (executor != null) { executor.shutdown(); } }
     public boolean awaitTermination(long nanos) throws InterruptedException {
@@ -46,6 +59,5 @@ public final class PaimonCompactionLifecycle {
     }
 
     public void auditControlFailure() { if (executor != null) { executor.audit(); } }
-    public void sealFinalPrepare() { if (executor != null) { executor.auditAndSeal(); } }
 
 }

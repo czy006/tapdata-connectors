@@ -23,7 +23,6 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.sink.TableWriteImpl;
@@ -74,9 +73,9 @@ class PaimonFinalPrepareBucketModeIntegrationTest {
         }
     }
 
-    @ParameterizedTest(name = "{0}: 已确认业务后的 final prepare 没有业务增量")
+    @ParameterizedTest(name = "{0}: 停止保留已确认业务与提交标识")
     @EnumSource(Mode.class)
-    void finalPrepareMustKeepBusinessRowsAndConfirmedCommitIdentityUnchanged(Mode mode)
+    void stopMustKeepBusinessRowsAndConfirmedCommitIdentityUnchanged(Mode mode)
             throws Exception {
         try (Fixture fixture = new Fixture(mode)) {
             assertEquals(mode.expectedBucketMode, fixture.context.bucketMode());
@@ -94,23 +93,14 @@ class PaimonFinalPrepareBucketModeIntegrationTest {
             assertEquals(1L, fixture.savedIdentifier.get());
             assertEquals(1, fixture.commitCalls.get());
 
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS,
-                    fixture.context.closeForStop(true, phase -> { }));
-            assertEquals(1, fixture.strategy.finalPrepareCalls.get(),
-                    "通过真实模式策略的最终准备入口执行一次，不能绕过模式钩子");
-            assertNotNull(fixture.strategy.finalMessages);
-            for (CommitMessage message : fixture.strategy.finalMessages) {
-                CommitMessageImpl nativeMessage = assertInstanceOf(CommitMessageImpl.class, message);
-                assertTrue(nativeMessage.newFilesIncrement().isEmpty(),
-                        mode + " 最终 DataIncrement 的 data/changelog/index 全部必须为空");
-                assertTrue(nativeMessage.isEmpty(), "单轮业务已提交，没有额外 Compaction 结果");
-            }
-            assertFalse(PaimonNativeWriteAccess.hasFinalCompaction(fixture.strategy.finalMessages));
+            fixture.context.close();
+            assertEquals(1, fixture.strategy.businessPrepareCalls.get(),
+                    "仅业务提交触发模式钩子，停机不发起新的 prepare");
             assertEquals(businessSnapshot,
                     fixture.table.latestSnapshot().orElseThrow(AssertionError::new).id(),
-                    "完全空的最终准备不能触发原生空 APPEND");
+                    "停止不触发原生空 APPEND");
             assertEquals(expectedRows, readRows(fixture.table, mode));
-            assertEquals(1L, fixture.savedIdentifier.get(), "最终空结果不推进持久化提交标识");
+            assertEquals(1L, fixture.savedIdentifier.get(), "停止不推进持久化提交标识");
             assertEquals(1, fixture.stateSaves.get());
             assertEquals(1, fixture.commitCalls.get());
             assertEquals(0, fixture.recoveryCalls.get());
@@ -272,25 +262,18 @@ class PaimonFinalPrepareBucketModeIntegrationTest {
     /** 观察真实策略返回值，路由、模式钩子、prepare 和 close 都委托原实现。 */
     private static final class CapturingStrategy implements PaimonBucketWriterStrategy {
         final PaimonBucketWriterStrategy delegate;
-        final AtomicInteger finalPrepareCalls = new AtomicInteger();
-        List<CommitMessage> finalMessages;
+        final AtomicInteger businessPrepareCalls = new AtomicInteger();
 
         CapturingStrategy(PaimonBucketWriterStrategy delegate) { this.delegate = delegate; }
         @Override public BucketMode bucketMode() { return delegate.bucketMode(); }
         @Override public PaimonWriteSemanticContract writeSemanticContract() { return delegate.writeSemanticContract(); }
         @Override public void validateRoutingRow(InternalRow row, String operation) { delegate.validateRoutingRow(row, operation); }
         @Override public void write(InternalRow row) throws Exception { delegate.write(row); }
-        @Override public List<CommitMessage> prepareCommit(long id) throws Exception { return delegate.prepareCommit(id); }
-        @Override
-        public List<CommitMessage> prepareFinalCommit(long id) throws Exception {
-            // 原生 MergeTree/Append 的 prepare(true) 会等待；Postpone.prepare 只 flush，
-            // sync 不调度任务。模式钩子仍需运行，才能证明动态 index 的 DataIncrement 为空。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/postpone/PostponeBucketWriter.java#L215-L237
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/append/AppendOnlyWriter.java#L221-L245
-            finalPrepareCalls.incrementAndGet();
-            finalMessages = new ArrayList<>(delegate.prepareFinalCommit(id));
-            return finalMessages;
+        @Override public List<CommitMessage> prepareCommit(long id) throws Exception {
+            businessPrepareCalls.incrementAndGet();
+            return delegate.prepareCommit(id);
         }
+
         @Override public void close() throws Exception { delegate.close(); }
     }
 }

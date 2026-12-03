@@ -1,12 +1,8 @@
 package io.tapdata.connector.paimon.write;
 
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.io.CompactIncrement;
-import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.FileStoreWrite;
-import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.utils.RecordWriter;
@@ -24,26 +20,12 @@ import static org.mockito.Mockito.*;
 
 class PaimonNativeWriteAccessTest {
     @Test
-    void unknownWriterAndCommitMessageImplementationsMustFailClosed() {
+    void unknownWriterImplementationsMustFailClosed() {
         assertThrows(IllegalArgumentException.class,
                 () -> PaimonNativeWriteAccess.of(mock(StreamTableWrite.class)));
         TableWriteImpl raw = mock(TableWriteImpl.class);
         when(raw.getWrite()).thenReturn(mock(FileStoreWrite.class));
         assertThrows(IllegalArgumentException.class, () -> PaimonNativeWriteAccess.of(raw));
-        assertThrows(IllegalArgumentException.class,
-                () -> PaimonNativeWriteAccess.hasFinalCompaction(Collections.singletonList(mock(CommitMessage.class))));
-    }
-
-    @Test
-    void finalMessagesMustRejectAnyUnconfirmedDataIncrement() {
-        DataIncrement data = mock(DataIncrement.class);
-        when(data.isEmpty()).thenReturn(false);
-        CommitMessage mixed = new CommitMessageImpl(BinaryRow.EMPTY_ROW, 0, 1, data, CompactIncrement.emptyIncrement());
-        assertThrows(IllegalStateException.class,
-                () -> PaimonNativeWriteAccess.hasFinalCompaction(Collections.singletonList(mixed)));
-        CommitMessage empty = new CommitMessageImpl(BinaryRow.EMPTY_ROW, 0, 1,
-                DataIncrement.emptyIncrement(), CompactIncrement.emptyIncrement());
-        assertFalse(PaimonNativeWriteAccess.hasFinalCompaction(Collections.singletonList(empty)));
     }
 
     @Test

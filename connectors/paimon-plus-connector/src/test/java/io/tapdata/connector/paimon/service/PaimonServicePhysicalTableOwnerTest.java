@@ -244,7 +244,7 @@ class PaimonServicePhysicalTableOwnerTest {
     }
 
     @Test
-    void blockedCompactionMustKeepOwnerUntilCompleteResourceCleanup() throws Exception {
+    void blockedCompactionKeepsSpillWhileWriteOwnerCanMove() throws Exception {
         try (DdlOwnerFixture fixture = new DdlOwnerFixture()) {
             fixture.startCompaction();
             AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -253,8 +253,11 @@ class PaimonServicePhysicalTableOwnerTest {
                 close.join(500L);
                 assertTrue(close.isAlive(), "Compaction 尚未退出时 close 不能返回");
                 assertFalse(fixture.context.cleanupComplete());
-                fixture.assertOwnerRejected();
-                fixture.assertResourcesNotClosed();
+                verify(fixture.committer, org.mockito.Mockito.timeout(3000)).close();
+                verify(fixture.strategy, never()).close();
+                verify(fixture.ioManager, never()).close();
+                assertDoesNotThrow(() -> fixture.register.invoke(
+                        fixture.second, DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
             } finally {
                 fixture.releaseCompaction.countDown();
             }
@@ -377,20 +380,29 @@ class PaimonServicePhysicalTableOwnerTest {
             Thread close = closeInThread(fixture.first, closeFailure);
             try {
                 close.join(500L);
-                assertTrue(close.isAlive());
-                fixture.assertOwnerRejected();
-                fixture.assertResourcesNotClosed();
+                if (failureMode == DrainFailure.PENDING_RETRY_EXHAUSTED) {
+                    fixture.assertOwnerRejected();
+                }
+                verify(fixture.strategy, never()).close();
+                verify(fixture.ioManager, never()).close();
             } finally {
                 fixture.releaseCompaction.countDown();
             }
             close.join(3_000L);
             assertFalse(close.isAlive());
             assertSame(expected, closeFailure.get());
-            assertTrue(fixture.context.cleanupComplete());
-            assertTrue(fixture.lifecycle.compactionExecutor().isTerminated());
-            assertDoesNotThrow(() -> fixture.register.invoke(
-                    fixture.second, DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
-            fixture.assertResourcesClosedOnce();
+            if (failureMode == DrainFailure.PENDING_RETRY_EXHAUSTED) {
+                assertTrue(fixture.context.cleanupComplete());
+                assertTrue(fixture.context.hasPendingCommit());
+                fixture.assertResourcesClosedOnce();
+                fixture.assertOwnerRejected();
+            } else {
+                assertTrue(fixture.context.cleanupComplete());
+                assertTrue(fixture.lifecycle.compactionExecutor().isTerminated());
+                assertDoesNotThrow(() -> fixture.register.invoke(
+                        fixture.second, DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
+                fixture.assertResourcesClosedOnce();
+            }
         }
     }
 
@@ -460,6 +472,52 @@ class PaimonServicePhysicalTableOwnerTest {
                 assertDoesNotThrow(() -> fixture.register.invoke(
                         fixture.second, DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
             }
+        }
+    }
+
+    @ParameterizedTest(name = "caller interrupted={0}")
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void clearCannotStartTruncateAfterCallerLeavesDuringCommitterAllocation(boolean interrupted)
+            throws Exception {
+        try (DdlOwnerFixture fixture = new DdlOwnerFixture()) {
+            if (!interrupted) {
+                ((PaimonConfig) serviceField(fixture.first, "config")).setStopTimeoutSeconds(1);
+            }
+            BatchWriteBuilder builder = mock(BatchWriteBuilder.class);
+            when(fixture.catalog.getTable(DdlOwnerFixture.IDENTIFIER)).thenReturn(fixture.physicalTable);
+            when(fixture.physicalTable.newBatchWriteBuilder()).thenReturn(builder);
+            CountDownLatch allocating = new CountDownLatch(1);
+            CountDownLatch finishAllocation = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                allocating.countDown();
+                awaitUninterruptibly(finishAllocation);
+                return fixture.truncateCommitter;
+            }).when(builder).newCommit();
+
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread caller = new Thread(() -> {
+                try { DdlOperation.CLEAR.run(fixture.first); }
+                catch (Exception caught) { failure.set(caught); }
+            });
+            caller.setDaemon(true);
+            caller.start();
+            try {
+                assertTrue(allocating.await(3, TimeUnit.SECONDS));
+                if (interrupted) { caller.interrupt(); }
+                caller.join(3_000L);
+                assertFalse(caller.isAlive());
+                if (interrupted) {
+                    assertInstanceOf(InterruptedException.class, failure.get());
+                } else {
+                    assertTrue(failure.get().getMessage().contains("DDL stop timeout"));
+                }
+                fixture.assertOwnerRejected();
+            } finally {
+                finishAllocation.countDown();
+            }
+
+            verify(fixture.truncateCommitter, org.mockito.Mockito.timeout(3000)).close();
+            verify(fixture.truncateCommitter, never()).truncateTable();
         }
     }
 
@@ -541,7 +599,6 @@ class PaimonServicePhysicalTableOwnerTest {
                 assertTrue(fixture.context.cleanupComplete());
                 fixture.assertResourcesClosedOnce();
                 operation.verifyAction(fixture);
-                verify(fixture.strategy, never()).prepareFinalCommit(anyLong());
                 assertDoesNotThrow(() -> fixture.register.invoke(
                         fixture.second, DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
             } finally {
@@ -561,8 +618,9 @@ class PaimonServicePhysicalTableOwnerTest {
             when(unknownContext.tableKey()).thenReturn(DdlOwnerFixture.TABLE_KEY);
             when(unknownContext.tableName()).thenReturn(DdlOwnerFixture.TABLE_NAME);
             doThrow(unknown).when(unknownContext).close();
-            when(unknownContext.closeForStop(org.mockito.ArgumentMatchers.anyBoolean(), any()))
-                    .thenThrow(unknown);
+            when(unknownContext.compactionTerminated()).thenReturn(true);
+            when(unknownContext.maintenanceTerminated()).thenReturn(true);
+            doThrow(unknown).when(unknownContext).closeStoppedCommitter();
             tableContexts(fixture.first).put(DdlOwnerFixture.TABLE_KEY, unknownContext);
 
             assertSame(unknown, assertThrows(Exception.class, () -> operation.run(fixture.first)));
@@ -591,7 +649,6 @@ class PaimonServicePhysicalTableOwnerTest {
 
             assertTrue(fixture.context.cleanupComplete());
             fixture.assertResourcesClosedOnce();
-            verify(fixture.strategy, never()).prepareFinalCommit(anyLong());
             if (operation == DdlOperation.CLEAR) {
                 verify(fixture.truncateCommitter, times(1)).close();
             }
@@ -722,10 +779,16 @@ class PaimonServicePhysicalTableOwnerTest {
 
             when(strategy.bucketMode()).thenReturn(BucketMode.HASH_FIXED);
             when(strategy.prepareCommit(0L)).thenReturn(messages);
-            when(strategy.prepareFinalCommit(anyLong())).thenReturn(Collections.emptyList());
             context = new PaimonTableWriteContext(TABLE_KEY, TABLE_NAME, "ddl-owner-test",
                     strategy, committer, ioManager, spillDirs, 0L,
                     PaimonTableWriteContext.CommitStateStore.NOOP, lifecycle);
+            // The synthetic CompactTask does no FileIO. Use a covered tracker to model a
+            // managed table whose output is known quiescent once the task has exited.
+            Class<?> outputType = io.tapdata.connector.paimon.fs.PaimonGuardedFileIO.Outputs.class;
+            Method trackOutputs = PaimonTableWriteContext.class.getDeclaredMethod("trackOutputs", outputType);
+            trackOutputs.setAccessible(true);
+            trackOutputs.invoke(context, new io.tapdata.connector.paimon.fs.PaimonGuardedFileIO.Outputs(
+                    physicalTable.location(), true));
             register.invoke(first, TABLE_KEY, physicalTable);
             tableContexts(first).put(TABLE_KEY, context);
         }

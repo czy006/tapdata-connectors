@@ -32,16 +32,16 @@ class AbstractPaimonBucketWriterStrategyTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(BucketMode.class)
-    void finalPrepareMustPreserveModeHookAndWaitForCompaction(BucketMode mode) throws Exception {
+    void businessPrepareMustPreserveModeHookAndNativeNonWaitingFlag(BucketMode mode) throws Exception {
         Fixture fixture = new Fixture(mode);
         TestStrategy strategy = fixture.strategy(mode, Collections.emptyList());
         List<CommitMessage> messages = Collections.singletonList(mock(CommitMessage.class));
-        when(fixture.writer.prepareCommit(true, 18L)).thenReturn(messages);
-        assertSame(messages, strategy.prepareFinalCommit(18L));
+        when(fixture.writer.prepareCommit(false, 18L)).thenReturn(messages);
+        assertSame(messages, strategy.prepareCommit(18L));
         InOrder order = inOrder(fixture.lifecycle, fixture.writer);
         order.verify(fixture.lifecycle).beforePrepare(18L);
-        order.verify(fixture.writer).prepareCommit(true, 18L);
-        verify(fixture.writer, never()).prepareCommit(false, 18L);
+        order.verify(fixture.writer).prepareCommit(false, 18L);
+        verify(fixture.writer, never()).prepareCommit(true, 18L);
     }
 
     @Test

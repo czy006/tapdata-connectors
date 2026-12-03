@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
@@ -29,6 +30,8 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -39,6 +42,57 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @DisabledOnOs(OS.WINDOWS)
 class PaimonSpillIsolatedClassLoaderIntegrationTest {
+
+    @Test
+    void writeOwnershipAndDropFencesAreSharedAcrossIndependentConnectorLoaders() throws Exception {
+        String physicalHash = UUID.randomUUID().toString();
+        String generationA = UUID.randomUUID().toString();
+        String generationB = UUID.randomUUID().toString();
+        try (URLClassLoader loaderA = IsolatedConnectorLoader.create();
+                URLClassLoader loaderB = IsolatedConnectorLoader.create()) {
+            String className = "io.tapdata.connector.paimon.service.PaimonJvmTableRegistry";
+            Class<?> registryA = loaderA.loadClass(className);
+            Class<?> registryB = loaderB.loadClass(className);
+            assertNotSame(registryA, registryB);
+            assertEquals(loaderA, registryA.getClassLoader());
+            assertEquals(loaderB, registryB.getClassLoader());
+            try {
+                assertNull(registry(registryA, "acquire", physicalHash, generationA));
+                assertEquals(generationA, registry(registryB, "acquire", physicalHash, generationB));
+                registry(registryA, "checkDrop", physicalHash, generationA);
+
+                registry(registryA, "protectDrop", physicalHash, generationA);
+                registry(registryA, "release", physicalHash, generationA);
+                assertNull(registry(registryB, "acquire", physicalHash, generationB));
+                InvocationTargetException blocked = assertThrows(InvocationTargetException.class,
+                        () -> registry(registryB, "checkDrop", physicalHash, generationB));
+                assertEquals("DropDeferredException", blocked.getCause().getClass().getSimpleName());
+
+                registry(registryB, "protectDrop", physicalHash, generationB);
+                registry(registryB, "release", physicalHash, generationB);
+                assertNull(registry(registryA, "acquire", physicalHash, generationA));
+                registry(registryA, "allowDrop", physicalHash, generationA);
+                InvocationTargetException stillBlocked = assertThrows(InvocationTargetException.class,
+                        () -> registry(registryA, "checkDrop", physicalHash, generationA));
+                assertEquals("DropDeferredException", stillBlocked.getCause().getClass().getSimpleName());
+                registry(registryB, "allowDrop", physicalHash, generationB);
+                registry(registryA, "checkDrop", physicalHash, generationA);
+            } finally {
+                registry(registryA, "allowDrop", physicalHash, generationA);
+                registry(registryB, "allowDrop", physicalHash, generationB);
+                registry(registryA, "release", physicalHash, generationA);
+                registry(registryB, "release", physicalHash, generationB);
+            }
+            assertTrue(System.getProperties().entrySet().stream()
+                    .noneMatch(entry -> entry.getKey().toString().contains(physicalHash)));
+        }
+    }
+
+    private static Object registry(Class<?> type, String action, String table, String generation) throws Exception {
+        Method method = type.getDeclaredMethod(action, String.class, String.class);
+        method.setAccessible(true);
+        return method.invoke(null, table, generation);
+    }
 
     /** AC-02（跨 ClassLoader）：loader B 回收时，对 loader A 命名空间中任何文件的打开次数为 0。 */
     @Test

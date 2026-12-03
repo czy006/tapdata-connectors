@@ -1,12 +1,12 @@
 package io.tapdata.connector.paimon.service;
 
 import io.tapdata.connector.paimon.util.PaimonFailures;
-import io.tapdata.connector.paimon.write.PaimonCompactionLifecycle;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -16,15 +16,12 @@ public final class PaimonStopController {
     private final LongSupplier nanoClock;
     private final String owner;
     private final long totalNanos;
-    private final long finalNanos;
-    private final long graceNanos;
     private final Map<Long, String> actions = new LinkedHashMap<>();
     private long actionSequence;
     private volatile boolean started;
     private volatile boolean frozen;
     private volatile boolean finished;
     private Throwable failure;
-    private volatile FinalAttempt finalAttempt;
     private StopTimeoutException timeout;
     volatile boolean workerInterrupted;
     private volatile Object resourceRoot;
@@ -34,23 +31,26 @@ public final class PaimonStopController {
     volatile Progress progress;
     final CountDownLatch completed = new CountDownLatch(1);
     volatile Thread worker;
-    volatile int discardedTables;
+    final java.util.concurrent.atomic.AtomicInteger discardedTables = new java.util.concurrent.atomic.AtomicInteger();
     volatile boolean startLogged;
     volatile boolean businessDrained;
     final java.util.concurrent.atomic.AtomicBoolean terminalLogged = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile Terminal terminal;
     public Terminal terminal() { return terminal; }
 
-    public PaimonStopController(String owner, long totalSeconds, long finalSeconds, long graceSeconds) {
-        this(owner, totalSeconds, finalSeconds, graceSeconds, System::nanoTime);
+    final AtomicBoolean compactionCancellationRequested = new AtomicBoolean();
+    volatile boolean compactionTerminated;
+    volatile boolean detached;
+    volatile java.util.Set<String> replayRequiredTables = java.util.Collections.emptySet();
+    volatile java.util.Set<String> pendingChangelogTables = java.util.Collections.emptySet();
+
+    public PaimonStopController(String owner, long totalSeconds) {
+        this(owner, totalSeconds, System::nanoTime);
     }
 
-    PaimonStopController(String owner, long totalSeconds, long finalSeconds, long graceSeconds,
-                         LongSupplier nanoClock) {
+    PaimonStopController(String owner, long totalSeconds, LongSupplier nanoClock) {
         this.owner = Objects.requireNonNull(owner);
         this.totalNanos = seconds(totalSeconds);
-        this.finalNanos = seconds(finalSeconds);
-        this.graceNanos = seconds(graceSeconds);
         this.nanoClock = Objects.requireNonNull(nanoClock);
         this.progress = new Progress("<service>", "DRAIN", nanoClock.getAsLong());
     }
@@ -89,9 +89,7 @@ public final class PaimonStopController {
     }
 
     private boolean expiredLocked() {
-        return started && (remainingNanos() == 0 || (finalAttempt != null
-                && finalAttempt.cancelRequested() && !finalAttempt.terminated
-                && now() - finalAttempt.cancelStarted >= graceNanos));
+        return started && remainingNanos() == 0;
     }
 
     /** 仅短准入，已取得许可的外部调用可迟到返回；后续动作必须重新准入。 */
@@ -128,68 +126,12 @@ public final class PaimonStopController {
         synchronized (gate) { checkLocked(action); return mutation.get(); }
     }
 
+    public boolean hasInFlightActions() {
+        synchronized (gate) { return !actions.isEmpty(); }
+    }
+
     public String inFlightActions() {
         synchronized (gate) { return actions.values().toString(); }
-    }
-
-    public FinalAttempt beginFinal(String table, long identifier, PaimonCompactionLifecycle lifecycle) {
-        FinalAttempt attempt;
-        synchronized (gate) {
-            checkLocked("final prepare");
-            if (finalAttempt != null && !finalAttempt.terminated) {
-                throw new IllegalStateException("Previous final attempt is not terminated");
-            }
-            long allowance = Math.min(finalNanos, Math.max(0, remainingNanos() - graceNanos));
-            attempt = new FinalAttempt(this, table, identifier, now(), allowance, lifecycle);
-            finalAttempt = attempt;
-        }
-        // executor 注册不持有控制锁；ready 发布前 supervisor 不向未绑定 executor 发取消。
-        if (lifecycle != null) { lifecycle.beginFinal(attempt); }
-        attempt.ready = true;
-        return attempt;
-    }
-
-    /** 只选择取消胜者；调用者必须在锁外向该 attempt 的 executor 发取消请求。 */
-    public FinalAttempt pollCancellation() {
-        synchronized (gate) {
-            if (frozen || finished || finalAttempt == null || finalAttempt.terminated || !finalAttempt.ready || finalAttempt.decision != Decision.PREPARING) {
-                return null;
-            }
-            if (now() - finalAttempt.started < finalAttempt.allowance) { return null; }
-            finalAttempt.cancelStarted = now();
-            finalAttempt.decision = Decision.CANCEL_REQUESTED;
-            return finalAttempt;
-        }
-    }
-
-    public boolean admitFinalCommit(FinalAttempt attempt) {
-        synchronized (gate) {
-            checkLocked("final commit");
-            if (failure != null) { throw new IllegalStateException("STOP control failure prevents final commit", failure); }
-            requireCurrent(attempt);
-            if (attempt.decision == Decision.CANCEL_REQUESTED) { return false; }
-            if (attempt.decision != Decision.PREPARING) {
-                throw new IllegalStateException("Final decision already made");
-            }
-            // 截止与提交准入在同一门禁线性化；调用者随后分发取消，不在门禁内执行 executor。
-            if (now() - attempt.started >= attempt.allowance) {
-                attempt.cancelStarted = now();
-                attempt.decision = Decision.CANCEL_REQUESTED;
-                return false;
-            }
-            attempt.decision = Decision.COMMIT_ADMITTED;
-            return true;
-        }
-    }
-
-    public void finalTerminated(FinalAttempt attempt) {
-        synchronized (gate) { requireCurrent(attempt); attempt.terminated = true; }
-    }
-
-    private void requireCurrent(FinalAttempt attempt) {
-        if (attempt == null || finalAttempt != attempt) {
-            throw new IllegalArgumentException("Foreign final attempt");
-        }
     }
 
     public void recordFailure(Throwable next) {
@@ -209,39 +151,32 @@ public final class PaimonStopController {
                 timeout = new StopTimeoutException("Paimon STOP timeout; phase=" + p.phase + " table=" + p.tableKey
                         + " owner=" + owner + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(now() - startedNanos)
                         + " totalBudgetMs=" + TimeUnit.NANOSECONDS.toMillis(totalNanos)
-                        + " finalBudgetMs=" + TimeUnit.NANOSECONDS.toMillis(finalNanos)
-                        + " cancelGraceMs=" + TimeUnit.NANOSECONDS.toMillis(graceNanos)
-                        + "; resources retained until process exit");
+                        + "; unproven resources remain fenced");
             }
             return timeout;
         }
     }
 
     public void retain(Throwable cause, Object resourceRoot) {
-        refreshExecutorObservation();
         synchronized (gate) {
             if (finished) { return; }
+            if (!started) { start(); }
             frozen = true;
             if (failure == null) { failure = Objects.requireNonNull(cause); }
             else if (cause instanceof StopTimeoutException) { failure = PaimonFailures.append(failure, cause); }
-        }
-        // 强引用登记先于 finished/countDown；ConcurrentHashMap 操作不调用原生 IO。
-        PaimonStopResources.retain(this, this.resourceRoot == null ? resourceRoot : this.resourceRoot);
-        synchronized (gate) {
-            if (!finished) {
-                terminal = new Terminal(progress, failure, true, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
-                finished = true;
-            }
+            PaimonStopResources.retain(this, this.resourceRoot == null ? resourceRoot : this.resourceRoot);
+            terminal = new Terminal(progress, failure, true, now() - startedNanos, discardedTables.get(),
+                    actions.values().toString(), diagnosticsLocked(), timeout != null);
+            finished = true;
         }
         completed.countDown();
     }
 
     public void complete(Throwable cause) {
-        refreshExecutorObservation();
         synchronized (gate) {
             if (finished || frozen) { return; }
             if (failure == null) { failure = cause; }
-            terminal = new Terminal(progress, failure, false, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
+            terminal = new Terminal(progress, failure, false, now() - startedNanos, discardedTables.get(), actions.values().toString(), diagnosticsLocked(), timeout != null);
             finished = true;
         }
         completed.countDown();
@@ -264,66 +199,20 @@ public final class PaimonStopController {
         }
     }
 
-    public boolean finalCancellationRequested() {
-        FinalAttempt attempt = finalAttempt;
-        return attempt != null && attempt.cancelRequested();
-    }
-
-    // 观察实际 executor termination，不用 Future.isDone/cancel 作为资源退出证据。
-    // 外部组件调用在控制锁外；诊断字段不参与清理许可判定。
-    private void refreshExecutorObservation() {
-        FinalAttempt attempt = finalAttempt;
-        if (attempt != null && attempt.lifecycle != null && attempt.ready) {
-            attempt.executorTerminated = attempt.lifecycle.isTerminated();
-        }
-    }
-
     public String diagnostics() {
-        refreshExecutorObservation();
         synchronized (gate) { return diagnosticsLocked(); }
     }
 
     private String diagnosticsLocked() {
-        FinalAttempt attempt = finalAttempt;
-        return " attempt=" + (attempt == null ? "none" : attempt.identity())
-                + " remainingMs=" + TimeUnit.NANOSECONDS.toMillis(remainingNanos())
-                + " cancelRequested=" + (attempt != null && attempt.cancelRequested())
-                + " executorTerminated=" + (attempt == null || attempt.executorTerminated == null
-                        ? "unknown" : attempt.executorTerminated)
-                + " prepareReturned=" + (attempt != null && attempt.prepareReturned)
+        boolean cancellationRequested = compactionCancellationRequested.get();
+        return " remainingMs=" + TimeUnit.NANOSECONDS.toMillis(remainingNanos())
+                + " cancelRequested=" + cancellationRequested
+                + " executorTerminated=" + (cancellationRequested ? String.valueOf(compactionTerminated) : "unknown")
+                + " replayRequiredTables=" + replayRequiredTables
+                + " pendingChangelogTables=" + pendingChangelogTables
                 + " inFlightAction=" + actions.values();
     }
 
-    public static final class FinalAttempt {
-        private final PaimonStopController owner;
-        private final String table;
-        private final long identifier;
-        private final long started;
-        private final long allowance;
-        private final PaimonCompactionLifecycle lifecycle;
-        private volatile Decision decision = Decision.PREPARING;
-        private volatile long cancelStarted;
-        private volatile boolean terminated;
-        private volatile boolean ready;
-        private volatile boolean prepareReturned;
-        private volatile Boolean executorTerminated;
-        private FinalAttempt(PaimonStopController owner, String table, long identifier,
-                             long started, long allowance, PaimonCompactionLifecycle lifecycle) {
-            this.owner = owner; this.table = table; this.identifier = identifier;
-            this.started = started; this.allowance = allowance; this.lifecycle = lifecycle;
-        }
-        public void markPrepareReturned() { prepareReturned = true; }
-        public boolean cancelRequested() { return decision == Decision.CANCEL_REQUESTED; }
-        public boolean permitsPrepare() { return allowance > 0 && !cancelRequested() && !owner.isRetained(); }
-        public boolean belongsTo(PaimonCompactionLifecycle value) { return lifecycle == value; }
-        public String identity() { return owner.owner + ':' + table + ':' + identifier; }
-        public void requestCancellation() {
-            if (!cancelRequested()) { throw new IllegalStateException("Cancellation was not admitted"); }
-            if (lifecycle != null) { lifecycle.cancelForStop(this); }
-        }
-    }
-
-    private enum Decision { PREPARING, COMMIT_ADMITTED, CANCEL_REQUESTED }
     static final class Progress {
         final String tableKey; final String phase; final long startedNanos;
         Progress(String tableKey, String phase, long startedNanos) {

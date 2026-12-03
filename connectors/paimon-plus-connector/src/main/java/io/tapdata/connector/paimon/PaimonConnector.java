@@ -60,7 +60,8 @@ public class PaimonConnector extends ConnectorBase {
                     + "(?:[Zz]|[+-]\\d{2}:\\d{2}(?::\\d{2})?)?)?)");
     
     private PaimonConfig paimonConfig;
-    private PaimonService paimonService;
+    private volatile PaimonService paimonService;
+    private Throwable stopFailure;
 
     /**
      * Initialize connection when connector starts
@@ -84,9 +85,13 @@ public class PaimonConnector extends ConnectorBase {
             paimonConfig.setTableConfig(connectionContext.getTableNodeConfig());
         }
         // Initialize Paimon service
-        paimonService = new PaimonService(paimonConfig, connectionContext.getLog());
-        paimonService.setFlushOffsetCallback(connectionContext.getFlushOffsetCallback());
-        paimonService.init();
+        PaimonService service = new PaimonService(paimonConfig, connectionContext.getLog());
+        synchronized (this) {
+            stopFailure = null;
+            paimonService = service;
+        }
+        service.setFlushOffsetCallback(connectionContext.getFlushOffsetCallback());
+        service.init();
         
         connectionContext.getLog().info("Paimon connector started successfully");
     }
@@ -98,17 +103,29 @@ public class PaimonConnector extends ConnectorBase {
     */
     @Override
     public void onStop(TapConnectionContext connectionContext) throws Throwable {
-        if (paimonService != null) {
-            try {
-                paimonService.close();
-            } catch (Exception e) {
-                io.tapdata.connector.paimon.service.PaimonStopLog.offer(connectionContext.getLog(),
-                        "[paimon-stop] event=connector-stop-failed", e);
-                // A close failure can mean buffered rows were not committed. Propagate it through
-                // the PDK stop-failure channel so shutdown is never reported as successful.
-                throw e;
-            } finally {
-                paimonService = null;
+        PaimonService service;
+        synchronized (this) {
+            service = paimonService;
+            if (service == null) {
+                if (stopFailure != null) { throw stopFailure; }
+                return;
+            }
+        }
+        if (service.isStopWorkerThread()) { return; }
+        Throwable failure = null;
+        try {
+            service.close();
+        } catch (Exception | Error caught) {
+            failure = caught;
+            io.tapdata.connector.paimon.service.PaimonStopLog.offer(connectionContext.getLog(),
+                    "[paimon-stop] event=connector-stop-failed", failure);
+            throw caught;
+        } finally {
+            synchronized (this) {
+                if (paimonService == service) {
+                    stopFailure = failure;
+                    paimonService = null;
+                }
             }
         }
     }

@@ -63,47 +63,39 @@ class PaimonConfigTest {
     }
 
     @Test
-    void stopBudgetsMustRejectFractionOverflowNonPositiveAndTableOverrides() {
-        for (String key : Arrays.asList("stopTimeoutSeconds", "finalCompactionTimeoutSeconds", "compactionCancelGraceSeconds")) {
-            for (Object value : Arrays.asList(0, -1, 1.5, Long.MAX_VALUE, "2147483648", true, "invalid")) {
-                assertThrows(IllegalArgumentException.class, () -> new PaimonConfig().load(Collections.singletonMap(key, value)), key + "=" + value);
-            }
-            PaimonConfig config = new PaimonConfig();
-            config.setTableConfig(Collections.singletonMap("a", DataMap.create().kv(key, 10)));
-            assertThrows(IllegalArgumentException.class, config::validateStopBudgets);
-            assertDoesNotThrow(() -> new PaimonConfig().load(Collections.singletonMap(key, Integer.MAX_VALUE)));
+    void stopBudgetMustRejectFractionOverflowNonPositiveAndTableOverrides() {
+        String key = "stopTimeoutSeconds";
+        for (Object value : Arrays.asList(0, -1, 1.5, Long.MAX_VALUE, "2147483648", true, "invalid")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new PaimonConfig().load(Collections.singletonMap(key, value)), key + "=" + value);
         }
-    }
-
-    @Test
-    void stopBudgetsMustAllowTableDefaultsThatMatchEffectiveNodeValues() {
         PaimonConfig config = new PaimonConfig();
-        config.setTableConfig(Collections.singletonMap("orders", DataMap.create()
-                .kv("stopTimeoutSeconds", 180)
-                .kv("finalCompactionTimeoutSeconds", 120)
-                .kv("compactionCancelGraceSeconds", 30)));
-        assertDoesNotThrow(config::validateStopBudgets);
-
-        config.setStopTimeoutSeconds(45);
-        config.setFinalCompactionTimeoutSeconds(40);
-        config.setCompactionCancelGraceSeconds(15);
-        config.setTableConfig(Collections.singletonMap("orders", DataMap.create()
-                .kv("stopTimeoutSeconds", "45")
-                .kv("finalCompactionTimeoutSeconds", 40L)
-                .kv("compactionCancelGraceSeconds", 15.0)));
-        assertDoesNotThrow(config::validateStopBudgets);
+        config.setTableConfig(Collections.singletonMap("a", DataMap.create().kv(key, 10)));
+        assertThrows(IllegalArgumentException.class, config::validateStopBudgets);
+        assertDoesNotThrow(() -> new PaimonConfig().load(Collections.singletonMap(key, Integer.MAX_VALUE)));
     }
 
     @Test
-    void stopBudgetsMissingNullAndLayeredDefaultsMustMatch() {
-        PaimonConfig config = new PaimonConfig().load(Collections.emptyMap());
+    void stopBudgetKeepsExplicitValueAndIgnoresLegacyBudgetsAtEveryLevel() {
+        PaimonConfig config = new PaimonConfig()
+                .load(DataMap.create().kv("stopTimeoutSeconds", 180)
+                        .kv("finalCompactionTimeoutSeconds", "invalid"))
+                .load(DataMap.create().kv("compactionCancelGraceSeconds", -1));
+        config.setTableConfig(Collections.singletonMap("orders", DataMap.create()
+                .kv("stopTimeoutSeconds", "180")
+                .kv("finalCompactionTimeoutSeconds", -1)
+                .kv("compactionCancelGraceSeconds", "invalid")));
+        assertDoesNotThrow(config::validateStopBudgets);
         assertEquals(180, config.getStopTimeoutSeconds());
-        assertEquals(120, config.getFinalCompactionTimeoutSeconds());
-        assertEquals(30, config.getCompactionCancelGraceSeconds());
-        config.load(Collections.singletonMap("stopTimeoutSeconds", 20)).load(Collections.singletonMap("stopTimeoutSeconds", null));
-        config.setFinalCompactionTimeoutSeconds(null); config.setCompactionCancelGraceSeconds(null);
-        assertEquals(180, config.getStopTimeoutSeconds()); assertEquals(120, config.getFinalCompactionTimeoutSeconds());
-        assertEquals(30, config.getCompactionCancelGraceSeconds());
+    }
+
+    @Test
+    void stopBudgetDefaultsToSixtyForMissingOrNullValues() {
+        PaimonConfig config = new PaimonConfig().load(Collections.emptyMap());
+        assertEquals(60, config.getStopTimeoutSeconds());
+        config.load(Collections.singletonMap("stopTimeoutSeconds", 20))
+                .load(Collections.singletonMap("stopTimeoutSeconds", null));
+        assertEquals(60, config.getStopTimeoutSeconds());
     }
 
     @ParameterizedTest

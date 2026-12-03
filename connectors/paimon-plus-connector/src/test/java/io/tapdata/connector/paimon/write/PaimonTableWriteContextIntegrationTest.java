@@ -916,11 +916,6 @@ class PaimonTableWriteContextIntegrationTest {
         }
 
         @Override
-        public List<CommitMessage> prepareFinalCommit(long commitIdentifier) throws Exception {
-            return writer.prepareCommit(true, commitIdentifier);
-        }
-
-        @Override
         public void close() throws Exception {
             writer.close();
         }

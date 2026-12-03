@@ -97,7 +97,7 @@ class PaimonExpireModeValidationTest {
 
     private final class Fixture {
         final Log log = mock(Log.class);
-        final PaimonBoundedStopTest.Fixture stop = new PaimonBoundedStopTest.Fixture(180, 120, 30, log);
+        final PaimonBoundedStopTest.Fixture stop = new PaimonBoundedStopTest.Fixture(180, log);
         final Catalog catalog = mock(Catalog.class);
         final FileStoreTable async = table("ASYNC"), sync = table("SYNC");
 

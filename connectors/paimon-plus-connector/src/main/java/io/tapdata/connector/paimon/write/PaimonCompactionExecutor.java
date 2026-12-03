@@ -1,10 +1,11 @@
 package io.tapdata.connector.paimon.write;
 
 import org.apache.paimon.compact.CompactTask;
-import io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt;
-import java.util.ArrayList;
+import io.tapdata.connector.paimon.fs.PaimonGuardedFileIO;
+import io.tapdata.connector.paimon.service.PaimonStopController;
 
 import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -22,52 +23,92 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Paimon 1.3.2 Compaction 的唯一执行器：任务结果由原生 Future 消费，控制失败保存首个证据。 */
 public final class PaimonCompactionExecutor extends AbstractExecutorService {
     private static final ThreadGroup THREAD_GROUP = stableThreadGroup();
+    private static final ThreadPoolExecutor INTERRUPTS = interruptPool();
     private final ThreadPoolExecutor delegate;
+    private final AtomicInteger waiting = new AtomicInteger();
+    private enum CancellationOrigin { TASK_STOP, TABLE_CLOSE }
+
+    private volatile CancellationOrigin cancellationOrigin;
+    private volatile boolean submittedCompaction;
+    private PaimonGuardedFileIO.Outputs outputs;
+
+    void trackOutputs(PaimonGuardedFileIO.Outputs outputs) {
+        this.outputs = outputs;
+    }
     private final Object controlLock = new Object();
     private Throwable controlFailure;
-    private boolean sealed;
     private final Set<GuardedFuture<?>> outstanding = Collections.newSetFromMap(new IdentityHashMap<>());
-    private volatile FinalAttempt finalAttempt;
-    private volatile io.tapdata.connector.paimon.service.PaimonStopController stopController;
-    void attachStopController(io.tapdata.connector.paimon.service.PaimonStopController controller) {
+    private volatile PaimonStopController stopController;
+    void attachStopController(PaimonStopController controller) {
         synchronized (controlLock) {
             if (stopController != null && stopController != controller) { throw new IllegalStateException("Compaction controller cannot change"); }
             stopController = controller;
         }
     }
 
-    public void beginFinal(FinalAttempt attempt) {
-        synchronized (controlLock) {
-            if (finalAttempt != null && finalAttempt != attempt) { throw new IllegalStateException("Foreign final attempt"); }
-            finalAttempt = attempt;
-        }
+    public boolean hasAwaitingBusiness() { return waiting.get() != 0; }
+
+    public boolean stopCancellationRequested() { return cancellationOrigin != null; }
+
+    public boolean hasSubmittedCompaction() { return submittedCompaction; }
+
+    public boolean cancelForStop() {
+        return cancel(CancellationOrigin.TASK_STOP);
     }
 
-    public void cancelForStop(FinalAttempt attempt) {
-        synchronized (controlLock) {
-            if (finalAttempt != attempt || !attempt.cancelRequested()) {
-                throw new IllegalArgumentException("Unauthorised Compaction cancellation");
-            }
-            sealed = true;
-            // 已入队和正在运行的任务都登记在 outstanding；cancel/isDone 不证明实际退场。
-            for (GuardedFuture<?> future : new ArrayList<>(outstanding)) { future.cancelForStop(attempt); }
-            for (Runnable queued : delegate.shutdownNow()) {
-                GuardedFuture<?> future = (GuardedFuture<?>) queued;
-                future.cancelForStop(attempt);
-                outstanding.remove(future); // 已移出队列，且不会开始 run。
-            }
-        }
+    boolean cancelForTableClose() {
+        return cancel(CancellationOrigin.TABLE_CLOSE);
     }
 
-    public boolean isStopCancellation(Throwable error, FinalAttempt attempt) {
-        if (error instanceof ExecutionException && error.getCause() instanceof StopCompactionCancelled) {
-            return ((StopCompactionCancelled) error.getCause()).attempt == attempt;
+    boolean isTaskStopCancellation(Throwable failure) {
+        return cancellationOrigin == CancellationOrigin.TASK_STOP && isStopCancellation(failure);
+    }
+
+    private boolean cancel(CancellationOrigin origin) {
+        Thread running = null;
+        boolean discarded;
+        synchronized (controlLock) {
+            if (cancellationOrigin != null) { return false; }
+            cancellationOrigin = origin;
+            discarded = !outstanding.isEmpty();
+            for (GuardedFuture<?> future : outstanding) {
+                Thread runner = future.cancelWithoutInterrupt(this);
+                if (runner != null) { running = runner; }
+            }
+            for (Runnable queued : delegate.getQueue().toArray(new Runnable[0])) {
+                if (delegate.remove(queued)) { outstanding.remove(queued); }
+            }
+            delegate.shutdown();
         }
-        return error instanceof StopSubmissionRejected && ((StopSubmissionRejected) error).attempt == attempt;
+        if (running != null) {
+            // Thread.interrupt may invoke a NIO interrupt handler synchronously.
+            Thread worker = running;
+            INTERRUPTS.execute(worker::interrupt);
+        }
+        return discarded;
+    }
+
+    public boolean isStopCancellation(Throwable failure) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (failure != null && seen.add(failure)) {
+            if (failure.getSuppressed().length != 0) { return false; }
+            if (failure instanceof StopCompactionCancelled) {
+                return ((StopCompactionCancelled) failure).attempt == this;
+            }
+            if (failure instanceof StopSubmissionRejected) {
+                return ((StopSubmissionRejected) failure).attempt == this;
+            }
+            if (!(failure instanceof ExecutionException) && failure.getClass() != RuntimeException.class) {
+                return false;
+            }
+            failure = failure.getCause();
+        }
+        return false;
     }
 
     public int outstandingCount() { synchronized (controlLock) { return outstanding.size(); } }
@@ -92,6 +133,7 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
         // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/compact/CompactTask.java#L34
         // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/append/BucketedAppendCompactManager.java#L115
         synchronized (controlLock) {
+            if (cancellationOrigin != null) { throw new StopSubmissionRejected(this); }
             if (stopController != null) { stopController.checkAction("submit compaction task"); }
             if (!(task instanceof CompactTask)) {
                 IllegalArgumentException failure = new IllegalArgumentException(
@@ -99,51 +141,42 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
                 recordControlFailure(failure);
                 throw failure;
             }
-            if (finalAttempt != null && finalAttempt.cancelRequested()) {
-                throw new StopSubmissionRejected(finalAttempt);
-            }
-            if (sealed) {
-                RejectedExecutionException failure = new RejectedExecutionException("Paimon final prepare is sealed");
-                recordControlFailure(failure);
-                throw failure;
-            }
             TaskState state = new TaskState();
             GuardedFuture<T> future = new GuardedFuture<>(() -> {
                 try {
-                    T result = task.call();
+                    T result = outputs == null ? task.call() : outputs.track(task);
                     if (Thread.currentThread().isInterrupted() && state.cancelOwner == null) {
                         throw new InterruptedException("Paimon Compaction worker interrupted");
                     }
                     return result;
                 } catch (Exception | Error failure) {
-                    if (state.cancelOwner != null) {
-                        // FutureTask 取消后会丢弃 callable 的结果；迟到 Error/独立 IO 必须另存审计证据。
-                        if (!onlyExpectedInterruption(failure)) { recordControlFailure(failure); }
-                        throw failure;
+                    synchronized (controlLock) {
+                        if (state.cancelOwner != null) {
+                            // FutureTask would hide the callable's own exception after cancellation.
+                            if (!onlyExpectedInterruption(failure)) { recordControlFailure(failure); }
+                            throw failure;
+                        }
+                        if (controlCause(failure) != null || Thread.currentThread().isInterrupted()) {
+                            recordControlFailure(failure);
+                            throw failure;
+                        }
+                        // FutureTask will publish this exception after the callable returns. Stop
+                        // may cancel in that gap, so preserve it if the stop wins the Future race.
+                        state.nativeFailure = failure;
+                        throw new NativeCompactionFailure(failure);
                     }
-                    if (controlCause(failure) != null || Thread.currentThread().isInterrupted()) {
-                        recordControlFailure(failure);
-                        throw failure;
-                    }
-                    throw new NativeCompactionFailure(failure);
                 }
             }, state);
             outstanding.add(future);
             try {
                 delegate.execute(future);
+                submittedCompaction = true;
             } catch (RejectedExecutionException failure) {
                 outstanding.remove(future);
                 recordControlFailure(failure);
                 throw failure;
             }
             return future;
-        }
-    }
-
-    public void auditAndSeal() {
-        synchronized (controlLock) {
-            sealed = true;
-            audit();
         }
     }
 
@@ -188,20 +221,27 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
     private static boolean onlyExpectedInterruption(Throwable failure) {
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         ArrayDeque<Throwable> pending = new ArrayDeque<>(); pending.add(failure);
+        boolean interrupted = false;
         while (!pending.isEmpty()) {
             Throwable next = pending.removeFirst();
             if (!seen.add(next)) { continue; }
-            if (!(next instanceof InterruptedException || next instanceof InterruptedIOException
-                    || next instanceof ClosedByInterruptException)) { return false; }
+            if (next instanceof Error || next instanceof SocketTimeoutException) { return false; }
+            boolean interrupt = next instanceof InterruptedException
+                    || next instanceof InterruptedIOException || next instanceof ClosedByInterruptException;
+            if (!interrupt && (!(next instanceof RuntimeException) || next.getCause() == null)) {
+                return false;
+            }
+            interrupted |= interrupt;
             if (next.getCause() != null) { pending.add(next.getCause()); }
             Collections.addAll(pending, next.getSuppressed());
         }
-        return true;
+        return interrupted;
     }
 
     private static final class TaskState {
-        volatile FinalAttempt cancelOwner;
+        volatile Object cancelOwner;
         volatile Thread runner;
+        Throwable nativeFailure; // guarded by controlLock
     }
 
     private final class GuardedFuture<T> extends FutureTask<T> {
@@ -211,28 +251,38 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
             state.runner = Thread.currentThread();
             try { super.run(); }
             finally {
-                state.runner = null;
+                synchronized (state) { state.runner = null; }
                 synchronized (controlLock) { outstanding.remove(this); }
             }
         }
-        private void cancelForStop(FinalAttempt attempt) {
-            if (isDone()) { return; }
-            if (state.runner != null && state.runner.isInterrupted()) {
+        private Thread cancelWithoutInterrupt(Object owner) {
+            if (isDone()) { return null; }
+            Thread runner = state.runner;
+            if (runner != null && runner.isInterrupted()) {
                 recordControlFailure(new InterruptedException("Worker was interrupted before controlled cancellation"));
             }
-            state.cancelOwner = attempt;
-            if (!super.cancel(true)) { state.cancelOwner = null; }
+            state.cancelOwner = owner;
+            if (super.cancel(false)) {
+                if (state.nativeFailure != null) { recordControlFailure(state.nativeFailure); }
+                return runner;
+            }
+            state.cancelOwner = null;
+            return null;
         }
+
         @Override public boolean cancel(boolean mayInterruptIfRunning) {
             synchronized (controlLock) {
-                if (sealed && !isDone()) {
-                    recordControlFailure(new IllegalStateException("Unexpected cancellation after final prepare"));
-                    return false;
-                }
-                boolean cancelled = super.cancel(mayInterruptIfRunning);
-                if (cancelled) { recordControlFailure(new CancellationException("Paimon Compaction cancelled externally")); }
-                return cancelled;
+                if (!super.cancel(false)) { return false; }
+                recordControlFailure(new CancellationException("Paimon Compaction cancelled externally"));
             }
+            if (mayInterruptIfRunning) {
+                // Keep the worker on this task until the signal is sent. Never wait for a
+                // channel interrupt handler while holding the executor's cancellation gate.
+                synchronized (state) {
+                    if (state.runner != null) { state.runner.interrupt(); }
+                }
+            }
+            return true;
         }
         private ExecutionException cancelled(CancellationException original) {
             synchronized (controlLock) {
@@ -246,24 +296,30 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
             }
         }
         @Override public T get() throws InterruptedException, ExecutionException {
+            boolean waits = !isDone();
+            if (waits) { waiting.incrementAndGet(); }
             try { return super.get(); }
             catch (CancellationException failure) { throw cancelled(failure); }
             catch (InterruptedException failure) { recordControlFailure(failure); throw failure; }
+            finally { if (waits) { waiting.decrementAndGet(); } }
         }
         @Override public T get(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+            boolean waits = !isDone();
+            if (waits) { waiting.incrementAndGet(); }
             try { return super.get(timeout, unit); }
             catch (CancellationException failure) { throw cancelled(failure); }
             catch (InterruptedException failure) { recordControlFailure(failure); throw failure; }
+            finally { if (waits) { waiting.decrementAndGet(); } }
         }
     }
 
     private static final class StopCompactionCancelled extends Exception {
-        final FinalAttempt attempt;
-        StopCompactionCancelled(FinalAttempt attempt) { super("STOP cancelled " + attempt.identity()); this.attempt = attempt; }
+        final Object attempt;
+        StopCompactionCancelled(Object attempt) { super("STOP cancelled Compaction"); this.attempt = attempt; }
     }
     private static final class StopSubmissionRejected extends RejectedExecutionException {
-        final FinalAttempt attempt;
-        StopSubmissionRejected(FinalAttempt attempt) { super("STOP sealed " + attempt.identity()); this.attempt = attempt; }
+        final Object attempt;
+        StopSubmissionRejected(Object attempt) { super("STOP sealed Compaction"); this.attempt = attempt; }
     }
 
     private static final class NativeCompactionFailure extends Exception {
@@ -295,6 +351,18 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
     @Override
     public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
         return delegate.awaitTermination(timeout, unit);
+    }
+
+    private static ThreadPoolExecutor interruptPool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(4, 4, 60, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), runnable -> {
+                    Thread thread = new Thread(THREAD_GROUP, runnable, "paimon-compaction-interrupt");
+                    thread.setDaemon(true);
+                    thread.setContextClassLoader(PaimonCompactionExecutor.class.getClassLoader());
+                    return thread;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     private static ThreadGroup stableThreadGroup() {

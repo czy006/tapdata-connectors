@@ -67,6 +67,14 @@ Paimon 存储数据的根路径。可以是:
 
 依据：[Paimon 1.3 配置说明](https://paimon.apache.org/docs/1.3/maintenance/configurations/#write-buffer-spillable)。
 
+### 任务停止与恢复
+
+新任务的 `stopTimeoutSeconds` 默认为 60 秒。从首次发起停止起，并发停止调用共享同一个截止时间。存量任务若显式配置了 180 秒，则继续使用 180 秒。历史配置 `finalCompactionTimeoutSeconds`、`compactionCancelGraceSeconds` 会被忽略。
+
+暂停会取消未完成的 Compaction。若受控取消打断 CDC 提交准备，表内没有待提交的全量记录，同一未确认源流内已提交的写入均可幂等重放，且没有其他故障或未决外部动作，任务正常返回并记录 `SUCCESS_REPLAY_REQUIRED` 告警。恢复后从已确认位点重放。配置了 `sequence.field` 的表若包含 `SUM` 等非幂等字段操作，同样会阻止自动重放。发生未知结果的提交时，旧写入 owner 保留。其他表取得快照静止与维护关闭证明后会自动释放，即使停机已经超时。旧表路径仍有后台输出时，`DROP TABLE` 会暂缓，直至输出静默。Spill 目录在实际访问者退出并完成关闭后释放。
+
+`pendingChangelogTables` 提示可能仍在等待 Changelog 的表。已提交快照仍可批读。`LOOKUP` 与 `FULL_COMPACTION` 的 Changelog 由后续相关 Compaction 或外部维护按 Paimon 原生语义产出。后者对同一个主键会输出相对于上次全量压缩的净变化。
+
 ### 存储类型
 选择 Paimon 的存储后端:
 - **Local**: 本地文件系统（用于测试）

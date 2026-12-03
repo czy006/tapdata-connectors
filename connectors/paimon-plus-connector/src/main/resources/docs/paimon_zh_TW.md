@@ -75,6 +75,14 @@ Paimon 數據庫名稱（默認：default）
 
 - **排查：** 租約的創建、退役、保留、回收與跳過事件寫入引擎日誌，logger 名為 `io.tapdata.connector.paimon.spill`；任務日誌只記錄摘要。
 
+### 任務停止與恢復
+
+新任務的 `stopTimeoutSeconds` 預設為 60 秒。並行停止共用首次請求設定的期限。既有任務若明確設定為 180 秒，會繼續使用該值。舊設定 `finalCompactionTimeoutSeconds` 和 `compactionCancelGraceSeconds` 會被忽略。
+
+暫停會取消尚未完成的 Compaction。若受控取消中斷 CDC 提交準備，表內沒有未提交的全量資料，同一未確認來源串流已提交的寫入均可冪等重播，且沒有其他故障或未決外部動作，任務會正常返回並記錄 `SUCCESS_REPLAY_REQUIRED` 警告。恢復後從最後確認的位點重播。若表包含 `SUM` 等非冪等欄位操作，即使設定了 `sequence.field`，也會阻止自動重播。提交結果不明的表會保留原寫入 owner。其他表取得快照靜止和維護關閉證明後會自動釋放，即使停機已逾時。舊表路徑仍有背景輸出時，`DROP TABLE` 會暫緩至輸出靜止。Spill 目錄會在實際使用者退出並完成關閉後釋放。
+
+`pendingChangelogTables` 列出可能仍在等待 Changelog 的表。已提交快照仍可批次讀取。後續相關 Compaction 或外部維護依 Paimon 原生語義產出 `LOOKUP` 與 `FULL_COMPACTION` Changelog。全量壓縮會產出每個主鍵自上次全量壓縮以來的淨變化。
+
 ## 數據類型映射
 
 | Paimon 類型 | Tapdata 類型 |

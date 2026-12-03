@@ -408,7 +408,7 @@ class PaimonSpillProcessIntegrationTest {
         private static java.lang.ref.WeakReference<org.apache.paimon.disk.IOManager> retainAndForget(
                 PaimonSpillDirCleaner.IOManagerBuildResult built) {
             io.tapdata.connector.paimon.service.PaimonStopController stop =
-                    new io.tapdata.connector.paimon.service.PaimonStopController("child-retained", 1, 1, 1);
+                    new io.tapdata.connector.paimon.service.PaimonStopController("child-retained", 1);
             io.tapdata.connector.paimon.service.PaimonStopResources ledger =
                     new io.tapdata.connector.paimon.service.PaimonStopResources();
             ledger.scope("retained IO", stop).reserve("IOManager").bind(built.ioManager());

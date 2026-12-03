@@ -22,6 +22,14 @@ The root path where Paimon stores data. This can be:
 - S3: `s3://bucket/path`
 - OSS: `oss://bucket/path`
 
+### Task Stop and Recovery
+
+New tasks default to a 60-second `stopTimeoutSeconds` budget. Concurrent stop calls share the deadline set by the first request. Existing tasks with an explicit 180-second budget retain that value. The legacy `finalCompactionTimeoutSeconds` and `compactionCancelGraceSeconds` settings are ignored.
+
+Pausing cancels unfinished compaction. If this interrupts CDC commit preparation, the task returns normally with a `SUCCESS_REPLAY_REQUIRED` warning only when the table has no uncommitted initial-sync rows, committed writes in the same unacknowledged source lane are safe to replay, and no unrelated failure or unresolved external action remains. Recovery replays from the last acknowledged offset. A table with a non-idempotent field operation such as `SUM` blocks automatic replay even when it declares a `sequence.field`. A table with an unknown commit result retains its write owner. Other tables release their write owners as soon as snapshot and maintenance activity has been proven to stop, including after a stop timeout. `DROP TABLE` waits for old table-path output to quiesce. Spill directories are released after their users exit and cleanup completes.
+
+`pendingChangelogTables` lists tables that may be waiting for changelog production. Committed snapshots remain available for batch reads. Subsequent relevant compaction or external maintenance produces `LOOKUP` and `FULL_COMPACTION` changelogs under native Paimon semantics. Full compaction publishes the net change for each primary key since the previous full compaction.
+
 ### Storage Type
 Select the storage backend for Paimon:
 - **Local**: Local file system (for testing)

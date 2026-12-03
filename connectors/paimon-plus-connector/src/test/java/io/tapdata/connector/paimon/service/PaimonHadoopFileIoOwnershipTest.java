@@ -283,8 +283,13 @@ class PaimonHadoopFileIoOwnershipTest {
         Field catalogField = PaimonService.class.getDeclaredField("catalog");
         catalogField.setAccessible(true);
         Catalog catalog = (Catalog) catalogField.get(service);
-        HadoopFileIO fileIO = (HadoopFileIO) ((AbstractCatalog) DelegateCatalog.rootCatalog(catalog)).fileIO();
-        return hadoopFileSystem(fileIO);
+        org.apache.paimon.fs.FileIO fileIO = ((AbstractCatalog) DelegateCatalog.rootCatalog(catalog)).fileIO();
+        if (fileIO instanceof io.tapdata.connector.paimon.fs.PaimonGuardedFileIO) {
+            Field delegate = fileIO.getClass().getDeclaredField("delegate");
+            delegate.setAccessible(true);
+            fileIO = (org.apache.paimon.fs.FileIO) delegate.get(fileIO);
+        }
+        return hadoopFileSystem((HadoopFileIO) fileIO);
     }
 
     private static FileSystem hadoopFileSystem(HadoopFileIO fileIO) throws Exception {

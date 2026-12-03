@@ -71,7 +71,7 @@ class PaimonCompactionLifecycleTest {
             assertTrue(fixture.returned.await(5L, TimeUnit.SECONDS));
             assertNull(fixture.waiterFailure.get());
             assertTrue(context.cleanupComplete());
-            assertFalse(fixture.workerInterrupted.get());
+            assertTrue(fixture.workerInterrupted.get());
             context.close();
             verify(io, times(1)).close();
         }
@@ -202,35 +202,11 @@ class PaimonCompactionLifecycleTest {
     }
 
     @Test
-    void progressMustBeEmittedOnceAndObserverFailureCannotBreakCleanup() throws Exception {
-        PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("default.progress");
-        PaimonBucketWriterStrategy strategy = mock(PaimonBucketWriterStrategy.class);
-        PaimonTableCommitter committer = mock(PaimonTableCommitter.class);
-        IOManager io = mock(IOManager.class);
-        PaimonTableWriteContext context = context(lifecycle, strategy, committer, io);
-        List<String> phases = new ArrayList<>();
-        try {
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS,
-                    context.closeForStop(false, phase -> {
-                        phases.add(phase);
-                        throw new IllegalStateException("INFO observer failure");
-                    }));
-            context.closeForStop(false, phases::add);
-            assertEquals(Arrays.asList("WAIT_COMPACTION", "CLOSE_WRITER",
-                    "CLOSE_COMMITTER", "CLOSE_SPILL"), phases);
-            assertTrue(context.cleanupComplete());
-            verify(io, times(1)).close();
-        } finally {
-            shutdownAndAssertTerminated(lifecycle);
-        }
-    }
-
-    @Test
     void explicitNoAsyncTestLifecycleCompletesWithoutCreatingAnExecutor() {
         PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.withoutCompactionExecutor();
         lifecycle.shutdown();
         assertTrue(assertDoesNotThrow(() -> lifecycle.awaitTermination(1)));
-        assertDoesNotThrow(lifecycle::sealFinalPrepare);
+        assertFalse(lifecycle.cancelForStop());
         assertDoesNotThrow(lifecycle::auditControlFailure);
     }
 

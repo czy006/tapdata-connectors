@@ -50,6 +50,15 @@ public final class PaimonStreamTableCommitter implements PaimonTableCommitter {
         nativeClose.close();
     }
 
+    void stopMaintenance() {
+        closed = true;
+        nativeClose.stopMaintenance();
+    }
+
+    boolean maintenanceTerminated() { return nativeClose.maintenanceTerminated(); }
+
+    void closeAfterMaintenance() throws Exception { nativeClose.closeAfterMaintenance(); }
+
     private void ensureOpen() {
         if (closed) {
             throw new IllegalStateException("Paimon table committer is closed");

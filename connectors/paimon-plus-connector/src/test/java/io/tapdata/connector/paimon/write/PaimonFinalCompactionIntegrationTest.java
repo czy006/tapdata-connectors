@@ -23,7 +23,6 @@ import org.apache.paimon.disk.FileIOChannel;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -43,7 +42,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -72,7 +70,7 @@ class PaimonFinalCompactionIntegrationTest {
     java.nio.file.Path tempDir;
 
     @Test
-    void failureInSecondRealBucketMustDiscardTheWholeFinalAttemptAfterFirstBucketWasPrepared()
+    void failureInSecondRealBucketDuringStopMustProtectBusinessSnapshot()
             throws Exception {
         try (Fixture fixture = new Fixture(2, 2)) {
             fixture.seedThreeVersionsInEveryBucket();
@@ -86,22 +84,8 @@ class PaimonFinalCompactionIntegrationTest {
                     "第二个真实 Compaction 必须进入被注入故障的 Spill 调用");
             fixture.io.assertRealSpills(2);
 
-            // 单线程 executor 开始第二桶前，第一桶任务已实际返回。公开 writers() 接缝
-            // 只替换遍历容器，保留原生 WriterContainer 与 RecordWriter 的全部状态。
-            // 确定遍历顺序后，prepare 等待第二桶的 Future 即证明第一桶已成功 drainIncrement。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L207-L267
-            AbstractFileStoreWrite<Object> nativeWrite = nativeWrite(fixture.rawWriter);
-            Map<Integer, AbstractFileStoreWrite.WriterContainer<Object>> buckets =
-                    nativeWrite.writers().get(BinaryRow.EMPTY_ROW);
-            assertEquals(2, buckets.size());
-            Map<Integer, AbstractFileStoreWrite.WriterContainer<Object>> ordered = new LinkedHashMap<>();
-            ordered.put(0, buckets.get(0));
-            ordered.put(1, buckets.get(1));
-            nativeWrite.writers().put(BinaryRow.EMPTY_ROW, ordered);
-
-            fixture.startFinalStop();
-            assertTrue(fixture.finalPrepareEntered.await(5L, TimeUnit.SECONDS));
-            awaitFinalPrepareWaitingForFuture(fixture.closer);
+            fixture.startClose();
+            fixture.awaitCancellation();
             assertEquals(1L, fixture.closeReturned.getCount());
             assertEquals(0, fixture.io.closeCount.get());
             for (String directory : fixture.spillDirectories) {
@@ -111,14 +95,12 @@ class PaimonFinalCompactionIntegrationTest {
             fixture.io.releaseFailure.countDown();
             assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS));
             joinAndAssertStopped(fixture.closer);
-            assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED,
-                    fixture.stopOutcome.get());
-            assertTrue(fixture.phases.stream().anyMatch(phase -> phase.startsWith("COMPACTION_DISCARDED")));
-            assertFalse(fixture.phases.contains("FINAL_COMMIT"), "部分成功不能进入外部提交");
+            Throwable closeFailure = fixture.closeFailure.get();
+            assertNotNull(closeFailure);
+            assertSame(fixture.io.injectedFailure, rootCause(closeFailure));
+            fixture.expectedCloseFailure = closeFailure;
             assertUnchangedBusinessAndCompleteCleanup(fixture, businessSnapshot, committedRows);
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED,
-                    fixture.context.closeForStop(true, ignored -> { }));
+            assertSame(closeFailure, assertThrows(Exception.class, fixture.context::close));
             assertEquals(1, fixture.io.closeCount.get(), "重复停止不能重复关闭 IOManager");
         }
     }
@@ -147,18 +129,13 @@ class PaimonFinalCompactionIntegrationTest {
             assertThrows(IllegalStateException.class,
                     () -> fixture.context.write(row(0, "不应接收的新业务")));
 
-            IllegalStateException stopFailure = assertThrows(IllegalStateException.class,
-                    () -> fixture.context.closeForStop(true, fixture.phases::add));
-            fixture.expectedCloseFailure = stopFailure;
-            assertTrue(stopFailure.getMessage().contains("business barrier"));
-            assertFalse(fixture.phases.stream().anyMatch(phase -> phase.startsWith("COMPACTION_DISCARDED")),
-                    "业务已经失败后不能输出 Compaction 放弃并成功退出");
+            fixture.context.close();
             assertUnchangedBusinessAndCompleteCleanup(fixture, businessSnapshot, committedRows);
         }
     }
 
     @Test
-    void wholeTableDiscardMustWaitForThirdRealBucketAfterSecondBucketFailed() throws Exception {
+    void stopMustWaitForThirdRealBucketAfterSecondBucketFailed() throws Exception {
         try (Fixture fixture = new Fixture(3, 2, 3)) {
             fixture.seedThreeVersionsInEveryBucket();
             long businessSnapshot = latestSnapshotId(fixture.table);
@@ -167,21 +144,11 @@ class PaimonFinalCompactionIntegrationTest {
                 fixture.rawWriter.compact(BinaryRow.EMPTY_ROW, bucket, true);
             }
             assertTrue(fixture.io.failureEntered.await(10L, TimeUnit.SECONDS));
-            AbstractFileStoreWrite<Object> nativeWrite = nativeWrite(fixture.rawWriter);
-            Map<Integer, AbstractFileStoreWrite.WriterContainer<Object>> buckets =
-                    nativeWrite.writers().get(BinaryRow.EMPTY_ROW);
-            Map<Integer, AbstractFileStoreWrite.WriterContainer<Object>> ordered = new LinkedHashMap<>();
-            for (int bucket = 0; bucket < 3; bucket++) { ordered.put(bucket, buckets.get(bucket)); }
-            nativeWrite.writers().put(BinaryRow.EMPTY_ROW, ordered);
-            fixture.startFinalStop();
-            assertTrue(fixture.finalPrepareEntered.await(5L, TimeUnit.SECONDS));
-            awaitFinalPrepareWaitingForFuture(fixture.closer);
-
             fixture.io.releaseFailure.countDown();
-            assertTrue(fixture.discardedObserved.await(5L, TimeUnit.SECONDS),
-                    "先证明整表最终尝试已经被标记为放弃");
             assertTrue(fixture.io.otherSpillEntered.await(10L, TimeUnit.SECONDS),
                     "第三个 CompactTask 必须真正进入 Spill，而不是停留在执行队列");
+            fixture.startClose();
+            fixture.awaitCancellation();
             fixture.io.assertRealSpills(3);
             assertFalse(fixture.closeReturned.await(250L, TimeUnit.MILLISECONDS),
                     "已经放弃提交也必须等第三桶实际退出");
@@ -198,9 +165,10 @@ class PaimonFinalCompactionIntegrationTest {
             fixture.io.releaseOtherSpill.countDown();
             assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS));
             joinAndAssertStopped(fixture.closer);
-            assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED,
-                    fixture.stopOutcome.get());
+            Throwable closeFailure = fixture.closeFailure.get();
+            assertNotNull(closeFailure);
+            assertSame(fixture.io.injectedFailure, rootCause(closeFailure));
+            fixture.expectedCloseFailure = closeFailure;
             assertEquals(3, fixture.commitCalls.get());
             assertEquals(0, fixture.recoveryCalls.get());
             assertUnchangedBusinessAndCompleteCleanup(fixture, businessSnapshot, committedRows);
@@ -265,36 +233,10 @@ class PaimonFinalCompactionIntegrationTest {
         return rows;
     }
 
-    @SuppressWarnings("unchecked")
-    private static AbstractFileStoreWrite<Object> nativeWrite(TableWriteImpl<?> writer) {
-        assertTrue(writer.getWrite() instanceof AbstractFileStoreWrite);
-        return (AbstractFileStoreWrite<Object>) writer.getWrite();
-    }
-
     private static Throwable rootCause(Throwable failure) {
         Throwable root = failure;
         while (root.getCause() != null) { root = root.getCause(); }
         return root;
-    }
-
-    private static void awaitFinalPrepareWaitingForFuture(Thread thread) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
-        while (thread.isAlive() && System.nanoTime() < deadline) {
-            boolean nativePrepare = false;
-            boolean futureGet = false;
-            for (StackTraceElement frame : thread.getStackTrace()) {
-                nativePrepare |= frame.getClassName().equals(
-                        "org.apache.paimon.operation.AbstractFileStoreWrite")
-                        && frame.getMethodName().equals("prepareCommit");
-                futureGet |= frame.getClassName().equals("org.apache.paimon.compact.CompactFutureManager")
-                        && frame.getMethodName().equals("obtainCompactResult");
-            }
-            if (nativePrepare && futureGet && thread.getState() == Thread.State.WAITING) {
-                return;
-            }
-            Thread.sleep(1L);
-        }
-        throw new AssertionError("最终 prepare 没有进入第二桶的真实 Future.get 等待");
     }
 
     private static void joinAndAssertStopped(Thread thread) throws InterruptedException {
@@ -310,11 +252,7 @@ class PaimonFinalCompactionIntegrationTest {
         final AtomicInteger stateSaves = new AtomicInteger();
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicInteger recoveryCalls = new AtomicInteger();
-        final List<String> phases = new CopyOnWriteArrayList<>();
-        final CountDownLatch finalPrepareEntered = new CountDownLatch(1);
-        final CountDownLatch discardedObserved = new CountDownLatch(1);
         final CountDownLatch closeReturned = new CountDownLatch(1);
-        final AtomicReference<PaimonTableWriteContext.StopOutcome> stopOutcome = new AtomicReference<>();
         final AtomicReference<Throwable> closeFailure = new AtomicReference<>();
         Catalog catalog;
         FileStoreTable table;
@@ -418,31 +356,26 @@ class PaimonFinalCompactionIntegrationTest {
             assertEquals(0, io.spillCalls.get(), "小业务 fixture 不应提前触发缓冲区 Spill");
         }
 
-        void startFinalStop() {
+        void startClose() {
             closer = new Thread(() -> {
                 try {
-                    stopOutcome.set(context.closeForStop(true, new PaimonTableWriteContext.CloseObserver() {
-                        @Override
-                        public void phase(String phase) {
-                            phases.add(phase);
-                            if ("FINAL_PREPARE".equals(phase)) { finalPrepareEntered.countDown(); }
-                        }
-
-                        @Override
-                        public void compactionDiscarded(long identifier, Throwable failure) {
-                            assertTrue(PaimonCompactionExecutor.isNativeCompactionFailure(failure));
-                            phases.add("COMPACTION_DISCARDED");
-                            discardedObserved.countDown();
-                        }
-                    }));
+                    context.close();
                 } catch (Throwable failure) {
                     closeFailure.set(failure);
                 } finally {
                     closeReturned.countDown();
                 }
-            }, "S06-final-multi-bucket-prepare");
+            }, "close-real-multi-bucket-writer");
             closer.setDaemon(true);
             closer.start();
+        }
+
+        void awaitCancellation() throws InterruptedException {
+            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!context.compactionCancellationRequested() && System.nanoTime() < limit) {
+                Thread.sleep(5L);
+            }
+            assertTrue(context.compactionCancellationRequested());
         }
 
         @Override
@@ -463,7 +396,7 @@ class PaimonFinalCompactionIntegrationTest {
             try {
                 if (context != null) {
                     try {
-                        context.closeForStop(false, ignored -> { });
+                        context.close();
                     } catch (Exception failure) {
                         if (failure != expectedCloseFailure || !context.cleanupComplete()) {
                             throw failure;

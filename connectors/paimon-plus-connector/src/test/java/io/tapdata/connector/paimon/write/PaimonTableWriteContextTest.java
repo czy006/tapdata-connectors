@@ -87,6 +87,24 @@ class PaimonTableWriteContextTest {
     }
 
     @Test
+    void snapshotCommitRejectedAtAdmissionMustNotCreateUnknownPendingEnvelope() throws Exception {
+        Fixture fixture = new Fixture(7L);
+        when(fixture.strategy.prepareCommit(7L))
+                .thenReturn(Collections.singletonList(mock(CommitMessage.class)));
+        io.tapdata.connector.paimon.service.PaimonStopController controller = org.mockito.Mockito.spy(
+                new io.tapdata.connector.paimon.service.PaimonStopController("check admission", 1));
+        fixture.context.attachStopScope(new io.tapdata.connector.paimon.service.PaimonStopResources()
+                .scope("test table", controller));
+        IllegalStateException deadline = new IllegalStateException("deadline closed the snapshot gate");
+        doThrow(deadline).when(controller).run(eq("snapshot commit"), org.mockito.ArgumentMatchers.any());
+
+        assertSame(deadline, assertThrows(IllegalStateException.class, fixture.context::commit));
+        assertFalse(fixture.context.hasPendingCommit());
+        verify(fixture.committer, never()).commit(anyLong(), anyList());
+        verify(fixture.committer, never()).filterAndCommit(anyMap());
+    }
+
+    @Test
     void directFailureAndRecoveryFailureMustRetainExactPendingForFilterOnlyRetry()
             throws Exception {
         Fixture fixture = new Fixture(3L);

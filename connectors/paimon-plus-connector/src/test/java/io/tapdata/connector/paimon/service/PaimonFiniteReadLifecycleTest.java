@@ -26,7 +26,7 @@ import static org.mockito.ArgumentMatchers.*;
 class PaimonFiniteReadLifecycleTest {
     @ParameterizedTest @ValueSource(strings = {"getTableCount", "discoverTables", "timestampToStreamOffset"})
     void metadataIngressMustBlockCatalogCleanupAndRejectLateNextCall(String method) throws Exception {
-        PaimonBoundedStopTest.Fixture f = new PaimonBoundedStopTest.Fixture(1, 1, 1);
+        PaimonBoundedStopTest.Fixture f = new PaimonBoundedStopTest.Fixture(1);
         Catalog catalog = mock(Catalog.class); set(f.service, "catalog", catalog);
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         if (method.equals("timestampToStreamOffset")) {
@@ -130,7 +130,7 @@ class PaimonFiniteReadLifecycleTest {
         Field field = owner.getClass().getDeclaredField(name); field.setAccessible(true); field.set(owner, value);
     }
     private static class ReadFixture {
-        final PaimonBoundedStopTest.Fixture f = new PaimonBoundedStopTest.Fixture(1, 1, 1);
+        final PaimonBoundedStopTest.Fixture f = new PaimonBoundedStopTest.Fixture(1);
         final Catalog catalog = mock(Catalog.class);
         final TableRead tableRead = mock(TableRead.class);
         final RecordReader<InternalRow> reader = mock(RecordReader.class);

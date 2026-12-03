@@ -302,6 +302,12 @@ public final class PaimonAsyncCommitScheduler {
         return worker == null || worker.awaitTermination(timeout, unit);
     }
 
+    public boolean isTerminated() {
+        synchronized (lock) {
+            return shutdown && (executor == null || executor.isTerminated());
+        }
+    }
+
     public boolean isWorkerCreated() {
         synchronized (lock) {
             return executor != null;
