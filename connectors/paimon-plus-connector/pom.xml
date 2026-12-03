@@ -243,6 +243,14 @@
                                         <exclude>org/apache/paimon/utils/HintFileUtils.class</exclude>
                                     </excludes>
                                 </filter>
+                                <!-- Package the connector's terminal-delivery fix, including its nested classes. -->
+                                <filter>
+                                    <artifact>org.apache.paimon:paimon-common</artifact>
+                                    <excludes>
+                                        <exclude>org/apache/paimon/fs/AsyncPositionOutputStream.class</exclude>
+                                        <exclude>org/apache/paimon/fs/AsyncPositionOutputStream$*.class</exclude>
+                                    </excludes>
+                                </filter>
                                 <filter>
                                     <artifact>org.apache.paimon:paimon-api</artifact>
                                     <excludes>

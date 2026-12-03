@@ -6,7 +6,7 @@
 
 ## 技术边界与工程门禁
 
-改动严格限定在 `connectors/paimon-plus-connector`（Java 8 字节码目标、Engine JDK 17、Paimon `1.3.2`、Hadoop `3.3.6`、既有 RocksDB `7.3.1` ABI）。不修改 Tapdata Engine / PDK 框架，不通过 `src/main/overwrite` 覆盖 Paimon 压缩或异步输出类，不改变 `PaimonWriteOptions.runtimeWriteTable`（仅覆盖 `write-buffer-spillable`）的正常运行期选项契约。覆盖全部 5 种分桶模式（`HASH_FIXED`、`HASH_DYNAMIC`、`KEY_DYNAMIC`、`BUCKET_UNAWARE`、`POSTPONE_MODE`）及 `SYNC`/`ASYNC` 快照维护模式。
+改动严格限定在 `connectors/paimon-plus-connector`（Java 8 字节码目标、Engine JDK 17、Paimon `1.3.2`、Hadoop `3.3.6`、既有 RocksDB `7.3.1` ABI）。不修改 Tapdata Engine / PDK 框架，沿既有 `src/main/overwrite` 机制仅补丁固定版本的 `AsyncPositionOutputStream`，不改变 `PaimonWriteOptions.runtimeWriteTable`（仅覆盖 `write-buffer-spillable`）的正常运行期选项契约。覆盖全部 5 种分桶模式（`HASH_FIXED`、`HASH_DYNAMIC`、`KEY_DYNAMIC`、`BUCKET_UNAWARE`、`POSTPONE_MODE`）及 `SYNC`/`ASYNC` 快照维护模式。
 
 ## 1. 独立取消、重放门禁与业务收口（FR-001 至 FR-005）
 
@@ -31,10 +31,10 @@
 ## 3. 跨加载器双门禁与 `AsyncPositionOutputStream` 封闭代关（FR-010、FR-012）
 
 1. **JVM 级零泄漏跨加载器门禁注册表**：以 `System.getProperties()` 按物理表哈希注册版本化字符串键，托管进程级 `writeOwners` 与 `dropFences`，不存放任何连接器自定义类对象。同 JVM 内无论复用同一连接器 `ClassLoader` 还是热加载产生新 `ClassLoader`，普通写入/`clearTable` 与破坏性 `dropTable` 均共享同一物理互斥视图且不阻碍旧 `ClassLoader` GC。`dropTable` 必须先独占取得 `writeOwners`，再核验 `dropFences` 为空，并在删除完成前持续持有 `writeOwners`；门禁拒绝不污染健康服务的 `stickyWriteFailure`。
-2. **`CatalogContext` 受管输出流封闭代关（根除 `EndEvent` 丢失导致的永久锁死）**：
-   - 利用 Paimon `1.3.2` 公开接缝 `CatalogContext.create(options, hadoopConf, preferIOLoader, null)`（`CatalogContext.java:88-94`、`FileIO.java:461-472`、`ResolvingFileIO.java:65-67`、`CatalogFactory.java:97-103`、`FileStoreTableFactory.java:89-98`），对连接器仓库 scheme 注入受管 `FileIO`，将 `newOutputStream` 包装为按表代次记账的 `GuardedPositionOutputStream`（统计在途 `inFlightIoCalls` 并支持 `sealed` 封闭）。
-   - 当某表代次的 `PaimonCompactionExecutor` 已物理终止且 `writerStrategy.close()` 已返回后，针对因 `AsyncPositionOutputStream.java:199-229` 中断漏入队 `EndEvent` 而未能触发 `out.close()` 的残余压缩临时流，执行 **`sealed = true`（阻断后续任何 `write/flush`）→ 等待 `inFlightIoCalls == 0` → 包装层主动幂等代关底层 `PositionOutputStream` 并清理该代次新建的未引用临时路径。删除或关闭失败时继续保留门禁**。
-   - 完成后该代次 `pathOutputProof` 确定性晋升为 `QUIESCENT`，立即按 token 清除 `dropFences`，并在所属 `PaimonService` 全部依赖归零后正常关闭 `Catalog`。路径静默后可恢复删表和 Catalog 关闭。原生空队列轮询任务的退出由 V07 单独验收。对配置了跨 scheme `data-file.external-paths`（`AbstractCatalog.java:343-345`）或自定义未包裹 `FileIO` 的表保持 `UNKNOWN_OR_ACTIVE` 保守防护。
+2. **`CatalogContext` 受管输出流与异步任务退场**：
+   - 利用 Paimon `1.3.2` 的 `CatalogContext.create(options, hadoopConf, preferIOLoader, null)` 对仓库注入受管 `FileIO`，将原生输出流与表代次一同登记。
+   - 连接器打包时用固定版本补丁替换 `AsyncPositionOutputStream` 及其内部类。终止事件使用无界队列的非中断入队，异常路径保留原中断信号。正常关闭依然写完排队数据。
+   - 当生产者已退出，清理器给残余受管异步流补发单流终止信号并等待对应任务自然退出。同步流使用原有封闭代关。清理未发布临时路径后撤销旧代次 `DROP` 门禁，全部依赖者退出后关闭 `Catalog`。真实阻塞 I/O 和未覆盖外部路径继续保守保留。
 
 ## 4. 配置、Changelog 原生语义与交付顺序（FR-006、FR-011、FR-013）
 

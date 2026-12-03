@@ -1,6 +1,8 @@
 package io.tapdata.connector.paimon.util;
 
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.fs.AsyncPositionOutputStream;
+import org.apache.paimon.fs.PositionOutputStream;
 
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
@@ -8,6 +10,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -19,6 +22,48 @@ import java.util.function.Consumer;
 public final class SpillLoaderDriver {
 
     private SpillLoaderDriver() {
+    }
+
+    public static Thread closeInterruptedAsyncOutput() throws Exception {
+        ThreadPoolExecutor workers = (ThreadPoolExecutor) AsyncPositionOutputStream.EXECUTOR_SERVICE;
+        // Exercise normal cached-pool retirement without waiting the production 60-second idle period.
+        workers.setKeepAliveTime(50, TimeUnit.MILLISECONDS);
+        CountDownLatch closed = new CountDownLatch(1);
+        AtomicReference<Thread> background = new AtomicReference<>();
+        Thread producer = Thread.currentThread();
+        ClassLoader previous = producer.getContextClassLoader();
+        producer.setContextClassLoader(SpillLoaderDriver.class.getClassLoader());
+        try {
+            AsyncPositionOutputStream output = new AsyncPositionOutputStream(new PositionOutputStream() {
+                @Override public long getPos() { return 0; }
+                @Override public void write(int value) { throw new AssertionError("No data should be written"); }
+                @Override public void write(byte[] data) { write(data, 0, data.length); }
+                @Override public void write(byte[] data, int offset, int length) {
+                    throw new AssertionError("No data should be written");
+                }
+                @Override public void flush() { throw new AssertionError("No data should be flushed"); }
+                @Override public void close() {
+                    background.set(Thread.currentThread());
+                    closed.countDown();
+                }
+            });
+            producer.interrupt();
+            try {
+                output.close();
+                throw new AssertionError("Interrupted close must report interruption");
+            } catch (RuntimeException failure) {
+                if (!(failure.getCause() instanceof InterruptedException) || !producer.isInterrupted()) {
+                    throw failure;
+                }
+            }
+        } finally {
+            Thread.interrupted();
+            producer.setContextClassLoader(previous);
+        }
+        if (!closed.await(5, TimeUnit.SECONDS)) {
+            throw new AssertionError("Native asynchronous writer did not close its output");
+        }
+        return background.get();
     }
 
     /** 当前 loader 中的回收者对 roots 执行一次回收；opened 记录本 loader 打开过的锁文件。返回回收数。 */

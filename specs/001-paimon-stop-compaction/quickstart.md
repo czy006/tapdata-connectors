@@ -50,15 +50,14 @@ mvn -B -ntp -pl connectors/paimon-plus-connector -am \
 ```bash
 mvn -B -ntp -pl connectors/paimon-plus-connector -am \
   -Dsurefire.failIfNoSpecifiedTests=false \
-  -Dtest=PaimonServicePhysicalTableOwnerTest,PaimonServiceDdlCompactionFailureTest,PaimonCompactionSpillLifecycleIntegrationTest,PaimonNativeStopContractTest,PaimonSpillLeaseTest,PaimonSpillOwnerIsolationRegressionTest,PaimonSpillIsolatedClassLoaderIntegrationTest,PaimonHadoopFileIoOwnershipTest test
+  -Dtest=PaimonServicePhysicalTableOwnerTest,PaimonServiceDdlCompactionFailureTest,PaimonCompactionSpillLifecycleIntegrationTest,PaimonNativeStopContractTest,PaimonSpillLeaseTest,PaimonSpillOwnerIsolationRegressionTest,PaimonSpillIsolatedClassLoaderIntegrationTest,PaimonHadoopFileIoOwnershipTest,PaimonServiceSyncStopIntegrationTest test
 ```
 
 - **新旧 Spill 隔离与 `clearTable` 放行**：旧压缩忽略中断期间，新实例以新 UUID Spill 租约正常写入提交及执行 `clearTable`；放行旧压缩退出清理后，新实例快照与租约完好无损。
-- **`AsyncPositionOutputStream` `EndEvent` 丢失封闭代关**：
-  - 模拟压缩线程带中断标志进入 `SingleFileWriter.abort()` 使 `AsyncPositionOutputStream.java:224` 漏入队 `EndEvent`：
-    1. 若底层 `GuardedPositionOutputStream` 仍有在途 `write/flush` 阻塞，验证期间拒绝 `DROP TABLE` 且保持 `Catalog` 开放；
-    2. 当本地压缩线程与 `writerStrategy.close()` 退出且在途 `write/flush` 归零后，验证包装层自动封闭并幂等代关底层流、晋升 `pathOutputProof = QUIESCENT`，随后 **`DROP TABLE` 与 `Catalog.close()` 正常放行成功**（不锁死至 Engine 重启）！
-  - 对照验证跨 scheme `data-file.external-paths` 未完全受管时保持保守拦阻 `DROP`。
+- **异步写入任务自然退出**：
+  - 带中断标志关闭异步流时，调用方保留中断异常。底层 I/O 阻塞期间，旧代次保持 `DROP TABLE` 禁止且 Catalog 开放。放行 I/O 后，验证对应异步任务自然完成、底层流只关闭一次、临时文件清理且 `DROP TABLE` 与 `Catalog.close()` 放行。
+  - 已退出的生产者没有请求关闭且异步队列为空时，清理器为该流补发终止事件。隔离 ClassLoader 测试验证工作线程随缓存池空闲超时自然结束。
+  - 跨 scheme `data-file.external-paths` 未完全受管时保持保守拦阻 `DROP`。
 - **同 JVM 跨 PDK `ClassLoader` 门禁可见性与零泄漏**：用两个独立 child-first 连接器 `ClassLoader` 验证 `JvmTableRegistry`（`System.getProperties()` 字符串键和值）对写入 owner 与 `DROP` 门禁双向可见，`dropTable` 拒绝不污染健康 writer，且卸载旧 `ClassLoader` 无自定义类引用残留。
 
 ## V05 — 配置兼容与 Paimon 原生 Changelog（SC-004、SC-005）
@@ -81,4 +80,4 @@ mvn -B -ntp -pl connectors/paimon-plus-connector -am test
 对照 V01 基线核验全模块单测与集成测试通过；在 Engine 验证正常任务、强制压缩等待任务、写中断故障任务与多表慢维护任务的暂停、立即恢复写入、删表门禁与恢复放行、位点一致性及资源收尾。
 
 
-原生异步输出的 V07 判定需独立检查线程退场。Paimon 1.3.2 的 `AsyncPositionOutputStream` 丢失 `EndEvent` 后可能在空队列上持续轮询。当前测试已验证底层输出封闭、代关、临时文件删除及 `DROP TABLE` 和 `Catalog.close()` 放行。测试结束时会显式停止故障注入产生的原生轮询任务，因此该用例不足以验收旧插件线程和 ClassLoader 的自然退场。
+本地原生测试无需显式取消异步任务或关闭全局执行器。V07 仍需在实际 Engine 中验证任务暂停、插件卸载和恢复的组合行为。

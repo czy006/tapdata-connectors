@@ -142,7 +142,7 @@ class PaimonServiceSyncStopIntegrationTest {
     }
 
     @Test
-    void nativeAsyncAbortKeepsDropAndCatalogFencedUntilTheRawWriteExits() throws Exception {
+    void nativeAsyncAbortExitsAndKeepsDropAndCatalogFencedUntilTheRawWriteExits() throws Exception {
         try (Fixture fixture = new Fixture(false, false);
                 Catalog dropCatalog = fixture.openCatalog()) {
             Catalog oldCatalog = spy(fixture.catalog);
@@ -205,6 +205,8 @@ class PaimonServiceSyncStopIntegrationTest {
                 verify(oldCatalog, never()).close();
 
                 releaseRawWrite.countDown();
+                Future<?> asyncTask = (Future<?>) field(nativeOutput.get(), "future").get(nativeOutput.get());
+                asyncTask.get(3, TimeUnit.SECONDS);
                 fixture.awaitClose();
                 verify(rawOutput, times(1)).close();
                 assertFalse(Files.exists(Paths.get(path.toUri())));
@@ -214,12 +216,29 @@ class PaimonServiceSyncStopIntegrationTest {
                 assertThrows(Catalog.TableNotExistException.class, () -> dropCatalog.getTable(IDENTIFIER));
             } finally {
                 releaseRawWrite.countDown();
-                AsyncPositionOutputStream async = nativeOutput.get();
-                if (async != null) {
-                    // Retire a native polling task in the fixture even after an assertion failure.
-                    ((Future<?>) field(async, "future").get(async)).cancel(true);
-                }
             }
+        }
+    }
+
+    @Test
+    void cleanupRetiresAnIdleAsyncWriterWithoutACloseRequest() throws Exception {
+        try (Fixture fixture = new Fixture(false, false)) {
+            Path path = new Path(fixture.table.location(), "idle-native-output");
+            AtomicReference<AsyncPositionOutputStream> output = new AtomicReference<>();
+            fixture.compaction.compactionExecutor().submit(new CompactTask(null) {
+                @Override
+                protected CompactResult doCompact() throws Exception {
+                    output.set(new AsyncPositionOutputStream(fixture.table.fileIO().newOutputStream(path, false)));
+                    return new CompactResult();
+                }
+            }).get(5, TimeUnit.SECONDS);
+            Future<?> asyncTask = (Future<?>) field(output.get(), "future").get(output.get());
+            assertFalse(asyncTask.isDone());
+
+            fixture.startClose();
+            fixture.awaitClose();
+            asyncTask.get(3, TimeUnit.SECONDS);
+            assertFalse(Files.exists(Paths.get(path.toUri())));
         }
     }
 

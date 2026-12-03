@@ -1,6 +1,7 @@
 package io.tapdata.connector.paimon.fs;
 
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.fs.AsyncPositionOutputStream;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileIOLoader;
 import org.apache.paimon.fs.FileStatus;
@@ -13,15 +14,17 @@ import org.apache.paimon.fs.RemoteIterator;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
-import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
-/** Retains control of an underlying output when Paimon's asynchronous stream loses its close event. */
+/** Retains unpublished output paths until their raw streams and asynchronous writers have closed. */
 public final class PaimonGuardedFileIO implements FileIO {
     private static final long serialVersionUID = 1L;
     private static final ThreadLocal<Outputs> CURRENT = new ThreadLocal<>();
@@ -87,6 +90,7 @@ public final class PaimonGuardedFileIO implements FileIO {
         private final URI table;
         private final boolean covered;
         private final Set<GuardedOutput> open = ConcurrentHashMap.newKeySet();
+        private final Set<GuardedOutput> aborted = ConcurrentHashMap.newKeySet();
         private volatile boolean used;
         private volatile boolean uncovered;
 
@@ -118,8 +122,9 @@ public final class PaimonGuardedFileIO implements FileIO {
         /** Caller has stopped all producers of new outputs, including the writer and compact worker. */
         public boolean closeResidualStreams() throws IOException {
             IOException failure = null;
-            java.util.List<GuardedOutput> residual = new ArrayList<>(open);
-            for (GuardedOutput stream : residual) { stream.seal(); }
+            Set<GuardedOutput> residual = new LinkedHashSet<>(open);
+            residual.addAll(aborted);
+            for (GuardedOutput stream : residual) { stream.stopResidualWrites(); }
             for (GuardedOutput stream : residual) {
                 try { stream.closeResidual(); }
                 catch (IOException error) {
@@ -128,17 +133,20 @@ public final class PaimonGuardedFileIO implements FileIO {
                 }
             }
             if (failure != null) { throw failure; }
-            return !used || (covered && !uncovered && open.isEmpty());
+            return !used || (covered && !uncovered && open.isEmpty() && aborted.isEmpty());
         }
     }
 
-    private static final class GuardedOutput extends PositionOutputStream {
+    private static final class GuardedOutput extends PositionOutputStream
+            implements AsyncPositionOutputStream.LifecycleListener {
         private final Outputs outputs;
         private final FileIO fileIO;
         private final PositionOutputStream delegate;
         private final Path path;
         private final boolean overwrite;
         private volatile boolean sealed;
+        private Runnable abortAsyncWriter;
+        private Future<?> asyncWriter;
         private boolean closed;
         private IOException closeFailure;
 
@@ -151,7 +159,10 @@ public final class PaimonGuardedFileIO implements FileIO {
             this.overwrite = overwrite;
         }
 
-        private void seal() { sealed = true; }
+        private void stopResidualWrites() {
+            if (abortAsyncWriter != null) { abortAsyncWriter.run(); }
+            else { sealed = true; }
+        }
 
         private void checkWritable() throws IOException {
             if (sealed) { throw new IOException("Paimon output sealed during stop: " + path); }
@@ -166,13 +177,38 @@ public final class PaimonGuardedFileIO implements FileIO {
         }
         @Override public synchronized void flush() throws IOException { checkWritable(); delegate.flush(); }
 
-        private synchronized void closeResidual() throws IOException {
+        @Override
+        public void onAsyncStart(Runnable abort, Future<?> writer) {
+            abortAsyncWriter = abort;
+            asyncWriter = writer;
+        }
+
+        @Override
+        public void onAsyncAbort() {
+            // SingleFileWriter may try to delete before the background stream publishes on close.
+            // Keep the path even if the native writer closes its raw stream before teardown starts.
+            outputs.aborted.add(this);
+        }
+
+        private void closeResidual() throws IOException {
+            // Wait outside the stream monitor: the native writer closes the raw stream itself.
+            if (asyncWriter != null) {
+                try { asyncWriter.get(); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for an aborted Paimon output " + path, interrupted);
+                }
+                catch (ExecutionException failure) {
+                    throw new IOException("Aborted Paimon output failed " + path, failure.getCause());
+                }
+            }
             close();
             // Native data writers create a unique path with overwrite=false and close it
             // before producing a commit message. A residual file has no published envelope.
             if (!overwrite && !fileIO.delete(path, false) && fileIO.exists(path)) {
                 throw new IOException("Could not remove aborted Paimon output " + path);
             }
+            outputs.aborted.remove(this);
         }
 
         @Override public synchronized void close() throws IOException {

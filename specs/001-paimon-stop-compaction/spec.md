@@ -23,7 +23,7 @@ Tapdata 用户暂停写入 Paimon 的任务时，待执行的 Compaction 应立�
 ### User Story 2 - 按表交出写入 owner，精确收敛异步输出、`DROP` 门禁与 Spill（P1）
 
 1. 停机时表 A 的维护或关闭调用阻塞，健康表 B 仍可独立取得本表的快照静止证明并在 `onStop()` 返回前交出写入 owner（涵盖 `SUCCESS_*`、`FAILED` 与 `FAILED_RETAINED` 全部终态）；表 A 的 owner 保留。若表 A 因维护（而非结果未知的未决写提交）阻塞至超时后自然结束，后台取得完整快照静止证明后自动释放 A 的旧 owner token，原停机结果保持不变；若表 A 存在结果未知的未决写提交（`pendingCommits` 非空且未获正向提交确认），则保持保留不自动解锁，防止破坏提交身份单调性。
-2. 旧实例已无法提交快照或执行过期维护，仅剩压缩、异步输出或本地收尾时，同表普通写入与元数据级 `clearTable` 可立即恢复，并使用独立 UUID Spill 租约。针对递归删表目录的 `DROP TABLE` 则受独立的物理表代次门禁保护：对于受连接器包装 `FileIO` 跟踪的表路径，在本地压缩线程与 `writerStrategy.close()` 退出、在途底层 `write/flush` 归零并由包装层封闭代关未决临时输出流后，即可晋升输出静默证明并撤销 `DROP` 门禁（即使原生 `AsyncPositionOutputStream` 因中断漏发 `EndEvent` 也不永久锁死删表或泄漏 `Catalog`）；仅在跨 scheme 外部路径或未受跟踪自定义 `FileIO` 等无法证明输出静默的场景下，将 `DROP` 门禁保留至旧进程退出。
+2. 旧实例已无法提交快照或执行过期维护，仅剩压缩、异步输出或本地收尾时，同表普通写入与元数据级 `clearTable` 可立即恢复，并使用独立 UUID Spill 租约。针对递归删表目录的 `DROP TABLE` 则受独立的物理表代次门禁保护：对于受连接器包装 `FileIO` 跟踪的表路径，在本地压缩线程与 `writerStrategy.close()` 退出、在途底层 `write/flush` 归零并由包装层封闭代关未决临时输出流后，即可晋升输出静默证明并撤销 `DROP` 门禁（补丁保证中断时仍投递 `EndEvent`，受管异步任务自然退出后才完成路径清理）；仅在跨 scheme 外部路径或未受跟踪自定义 `FileIO` 等无法证明输出静默的场景下，将 `DROP` 门禁保留至旧进程退出。
 3. 本地 Spill 在所有本地访问者（含前台写入、压缩 `MergeSorter`/`LookupLevels` 与 `GlobalIndexAssigner` RocksDB）实际退出后才按序关闭 Writer、`IOManager` 并核验 `ReleaseResult`。表 A 的阻塞关闭不得拖住有可用关闭槽位的表 B；槽位饱和时待办留在账本待容量恢复后推进；退役失败保留强引用与实际仍持有的 OS 锁。
 
 ### User Story 3 - 配置精简兼容及恢复后的 Paimon 原生读端语义（P1）
@@ -51,8 +51,8 @@ Tapdata 用户暂停写入 Paimon 的任务时，待执行的 Compaction 应立�
 
 ## Scope and Boundaries
 
-- **包含**：`connectors/paimon-plus-connector` 的停机控制、独立压缩取消、重放安全门禁、JVM 级跨连接器类加载器可见的写入 owner 与 `DROP` 双门禁、`CatalogContext` 受管输出流封闭代关、有界后台关闭与 Spill 退役校验、单超时配置收敛及配套测试/文档。
-- **不包含**：修改 Tapdata Engine / PDK 框架代码、升级或通过 `src/main/overwrite` 覆盖 Paimon `1.3.2` 压缩/异步流内核类、强制终止 JVM 线程、扫描清理远端表目录历史孤儿文件、跨机器/跨 Engine 进程的分布式表锁。
+- **包含**：`connectors/paimon-plus-connector` 的停机控制、独立压缩取消、重放安全门禁、JVM 级跨连接器类加载器可见的写入 owner 与 `DROP` 双门禁、`CatalogContext` 受管输出流封闭代关、Paimon 1.3.2 `AsyncPositionOutputStream` 的连接器内终止信号补丁、有界后台关闭与 Spill 退役校验、单超时配置收敛及配套测试/文档。
+- **不包含**：修改 Tapdata Engine / PDK 框架代码、升级 Paimon 或覆盖其压缩类、强制终止 JVM 线程、扫描清理远端表目录历史孤儿文件、跨机器/跨 Engine 进程的分布式表锁。
 
 ## Success Criteria
 
@@ -61,7 +61,7 @@ Tapdata 用户暂停写入 Paimon 的任务时，待执行的 Compaction 应立�
 | SC-001 | 真实强制压缩（`commit.force-compact=true`）与 sorted-run 超阈值等待路径、写中断故障停机、迟到注册上下文与单表 DDL 排空均能触发独立取消；仅无 `INITIAL_SYNC` 缓冲且同源流幂等的受控暂停取消返回 `SUCCESS_REPLAY_REQUIRED`，含全量未提交缓冲或非幂等追加部分提交的场景 100% 返回 `FAILED` 不静默丢数或重复写。 |
 | SC-002 | 从连接器入口严格按唯一 `stopTimeoutSeconds` 返回；虚拟时钟验证截止点与幂等重复关闭，真实时钟与 Engine 验证状态收敛。 |
 | SC-003 | 多表慢提交器、慢维护与慢关闭下健康表独立交出写入 owner（含 `FAILED` 终态）；维护迟到完成可自动解锁，而未决异常提交（`pendingCommits` 结果未知）100% 保持锁止不破坏提交身份；同 JVM（含独立连接器 `ClassLoader`）下写入恢复与 `DROP` 双门禁均生效。 |
-| SC-004 | 受管仓库路径即使触发 `AsyncPositionOutputStream` 漏发 `EndEvent`，在本地压缩退出且在途 `write/flush` 归零后底层输出流仍被封闭代关，`DROP TABLE` 与 `Catalog.close()` 正常放行不永久锁死；未覆盖跨 scheme 外部路径继续安全拦阻 `DROP`；单表阻塞关闭不拖累健康表回收 Spill；真实表验证批读快照、`LOOKUP` 补产与 `FULL_COMPACTION` 净变化。 |
+| SC-004 | 受管仓库路径在异步生产者被中断或退出前未请求关流时，后台写入任务仍会收到结束信号。真实 I/O 结束后任务自然退场，底层流关闭，`DROP TABLE` 与 `Catalog.close()` 正常放行；未覆盖跨 scheme 外部路径继续安全拦阻 `DROP`；单表阻塞关闭不拖累健康表回收 Spill；真实表验证批读快照、`LOOKUP` 补产与 `FULL_COMPACTION` 净变化。 |
 | SC-005 | 新建连接默认 `60` 秒，显式合法正整数（含存量落盘 `180`）生效，两个历史字段静默忽略；非停机配置、存储路由与正常写入选项契约不变。 |
 
 执行命令与完整场景见 [quickstart.md](quickstart.md)。

@@ -44,7 +44,7 @@
 - [x] T018 [US2] 实现表级本地访问者归零证明、Writer/Lookup/RocksDB → `IOManager` → `ReleaseResult` 严格校验退役顺序及快照静止证明判定（`data-model.md` `TableGeneration.localUsers`, `data-model.md` `TableGeneration.spillReleaseProof`, `data-model.md` `TableGeneration.snapshotProof`：明确排除 `pendingCommits` 非空的未知提交），涉及 `connectors/paimon-plus-connector/src/main/java/io/tapdata/connector/paimon/write/PaimonTableWriteContext.java`。验证 V03、V04。
 - [x] T019 [US2] 接通全终态（`SUCCESS_*`/`FAILED`/`FAILED_RETAINED`）按表先发 `DROP` 门禁再释放写入 owner、截止后仅针对确定安全表的自动解锁、独占写入权限下的 `dropTable` 旧代次核验（不误拦 `clearTable`、拒绝不写 `stickyWriteFailure`）及共享 `Catalog` 引用归零关闭（`data-model.md` `ServiceSharedLedger.catalogUsers`），涉及 `connectors/paimon-plus-connector/src/main/java/io/tapdata/connector/paimon/service/PaimonService.java`、`connectors/paimon-plus-connector/src/main/java/io/tapdata/connector/paimon/service/PaimonStopController.java` 与 `connectors/paimon-plus-connector/src/main/java/io/tapdata/connector/paimon/service/PaimonOrphanCompactionCleaner.java`。验证 V03、V04。
 
-**Checkpoint (US2)**：故障与超时场景下已证表立即释放写入 owner；`AsyncPositionOutputStream` 漏发 `EndEvent` 不再锁死 `DROP TABLE` 或泄漏 `Catalog`；未决异常提交严格保锁；跨 `ClassLoader` 门禁可见且零泄漏。
+**Checkpoint (US2)**：故障与超时场景下已证表立即释放写入 owner；异步写入任务在生产者中断或遗漏关闭时自然退出，随后放行已清理路径的 `DROP TABLE` 和 `Catalog.close()`；未决异常提交严格保锁；跨 `ClassLoader` 门禁共享且注册表无插件类型引用。
 
 ---
 
@@ -62,12 +62,13 @@
 - [x] T024 [P] 迁移旧停机最终压缩测试套件，仅替换旧 `FINAL_PREPARE`/`FINAL_COMMIT` 预期，完整保留 Paimon `1.3.2` 原生特征探针与正常业务提交/Spill 保护断言，涉及 `connectors/paimon-plus-connector/src/test/java/io/tapdata/connector/paimon/write/PaimonFinalCompactionTest.java`、`connectors/paimon-plus-connector/src/test/java/io/tapdata/connector/paimon/write/PaimonFinalCompactionIntegrationTest.java`、`connectors/paimon-plus-connector/src/test/java/io/tapdata/connector/paimon/write/PaimonFinalPrepareBucketModeIntegrationTest.java` 与 `connectors/paimon-plus-connector/src/test/java/io/tapdata/connector/paimon/write/PaimonNativeStopContractTest.java`。验证 V06。
 - [x] T025 [P] 更新中英繁三语操作文档（说明新建默认 60s 与存量任务显式 `180` 兼容提示、`SUCCESS_REPLAY_REQUIRED` 告警条件、超时后安全解锁与未决提交保锁边界、`DROP` 保护及 `LOOKUP`/`FULL_COMPACTION` 恢复补产语义），涉及 `connectors/paimon-plus-connector/src/main/resources/docs/paimon_zh_CN.md`、`connectors/paimon-plus-connector/src/main/resources/docs/paimon_en_US.md` 与 `connectors/paimon-plus-connector/src/main/resources/docs/paimon_zh_TW.md`。验证 V05。
 - [ ] T026 执行 `quickstart.md` V01–V07 全模块回归与 Engine 端到端验证，核对零泄漏线程、零泄漏 `ClassLoader`、零残留已证 Spill 目录，涉及 `connectors/paimon-plus-connector/pom.xml`。验证 V06、V07。
+- [x] T027 修补 Paimon 1.3.2 的异步结束事件，登记单流任务供受管残余输出退场。验证生产者中断和遗漏关闭、隔离缓存池工作线程自然退场、Spill 与 DROP 回归。
 
 ## 当前验收结果与缺口
 
-- V06 使用 JDK 17 运行 Connector Reactor 全量回归。Paimon 模块共 1390 项，1389 项通过，RustFS 集成 1 项因缺少测试环境跳过。
+- V06 使用 JDK 17 运行 Connector Reactor 全量回归。Paimon 模块共 1392 项，1391 项通过，RustFS 集成 1 项因缺少测试环境跳过。
 - V02 已验证两条真实 `prepareCommit(false)` 压缩等待路径、全量与同源流重放边界、以及 DDL 失效保护。仍需在 Engine 入口重放现场 `AbstractFileStoreScan.plan` 写线程中断和构造迟到回滚。
-- V04 已验证底层异步输出封闭与代关、残留文件删除、跨加载器门禁、以及跨 scheme 路径保留。Paimon 1.3.2 已丢失 `EndEvent` 且队列为空时，原生异步任务仍可能轮询。当前集成测试会显式结束该测试任务，V07 的生产线程及旧 ClassLoader 零泄漏尚未通过。
+- V04 已验证原生异步任务在中断或漏调用关闭时自然退出，受管输出代关、残留文件清理、跨加载器门禁和跨 scheme 路径保留。隔离插件中的缓存池工作线程通过空闲超时自然退场。Engine 实际插件卸载与端到端 V07 仍待验收。
 
 - 复审修订覆盖 `clearTable` 真正截断的准入、截止点后才返回的 Catalog、Spill IOManager 与 KEY_DYNAMIC RocksDB 资源释放、以及未决提交与本地 Spill 退役分离。跨实例来源位点持久化证明仍需 Engine 侧证据。
 

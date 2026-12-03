@@ -44,6 +44,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PaimonSpillIsolatedClassLoaderIntegrationTest {
 
     @Test
+    void interruptedAsyncOutputLetsTheIsolatedPoolThreadExit() throws Exception {
+        try (URLClassLoader loader = IsolatedConnectorLoader.create()) {
+            Thread worker = (Thread) invoke(loader, "closeInterruptedAsyncOutput", new Class<?>[0]);
+            worker.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(worker.isAlive(), "The old loader's native writer must leave the executor naturally");
+        }
+    }
+
+    @Test
     void writeOwnershipAndDropFencesAreSharedAcrossIndependentConnectorLoaders() throws Exception {
         String physicalHash = UUID.randomUUID().toString();
         String generationA = UUID.randomUUID().toString();

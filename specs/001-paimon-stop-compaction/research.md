@@ -42,3 +42,7 @@
 ## R-07 Changelog 原生补产语义
 
 - `LOOKUP`（[KeyValueFileStoreWrite.java:336-380](https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/KeyValueFileStoreWrite.java#L336-L380)、[LookupMergeTreeCompactRewriter.java:54-110](https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/LookupMergeTreeCompactRewriter.java#L54-L110)）与 `FULL_COMPACTION`（[FullChangelogMergeTreeCompactRewriter.java](https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/FullChangelogMergeTreeCompactRewriter.java)、[FullChangelogMergeFunctionWrapper.java:96-125](https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/FullChangelogMergeFunctionWrapper.java#L96-L125)）下，业务 `prepareCommit(false)` 提交 APPEND 快照保住最新态数据，Changelog 文件在后续相关压缩提交 COMPACT 快照时补产（其中 `FULL_COMPACTION` 对两次全量压缩之间同主键 `v0 → v1 → v2` 产出净变化 `INSERT:v2`）。
+
+### Paimon 1.3.2 异步线程退场补丁
+
+队列等待发生在单流原生任务内，关闭底层流不会唤醒它。连接器复用已有的 Paimon 类补丁机制，使终止事件在生产者已中断时仍能交付，并在生产者没有执行关闭时向受管流补发终止事件。清理器读取该流的任务结果并等待实际退出后再清理临时文件。异步写入功能和 Paimon 依赖版本继续保留。
